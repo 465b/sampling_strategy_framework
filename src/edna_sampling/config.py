@@ -893,10 +893,17 @@ class Analysis:
     statistic out of the tow window when condensing - with the layers measured
     from the surface, the deepest ones, where a layer straddling the bed holds
     part water and part seabed. 0 (the default) keeps every layer.
+
+    `tide_aware` makes `condense` divide by the volume of water at each output
+    time, with the free surface read from the hindcast (`water_level`), rather
+    than by the still-water volume. The whole column is then H + eta thick
+    instead of H. It needs the hindcast where `condense` runs, and a SCHISM or
+    SHYFEM one.
     """
 
     statistic: str | None = None
     drop_last_layers: int = 0
+    tide_aware: bool = True
     detection: Detection = field(default_factory=Detection)
     optimizer: Optimizer = field(default_factory=Optimizer)
     sweeps: Sweeps = field(default_factory=Sweeps)
@@ -904,16 +911,20 @@ class Analysis:
     @classmethod
     def from_dict(cls, d: dict) -> "Analysis":
         where = "analysis"
-        _check_unknown(d, ["statistic", "drop_last_layers", "detection", "optimizer",
-                           "sweeps"], where)
+        _check_unknown(d, ["statistic", "drop_last_layers", "tide_aware", "detection",
+                           "optimizer", "sweeps"], where)
         statistic = d.get("statistic")
         drop = d.get("drop_last_layers", 0)
         if isinstance(drop, bool) or not isinstance(drop, int) or drop < 0:
             raise ConfigError(f"{where}.drop_last_layers: must be a whole number >= 0, "
                               f"got {drop!r}")
+        tide_aware = d.get("tide_aware", True)
+        if not isinstance(tide_aware, bool):
+            raise ConfigError(f"{where}.tide_aware: must be true or false, got {tide_aware!r}")
         return cls(
             statistic=None if statistic is None else str(statistic),
             drop_last_layers=drop,
+            tide_aware=tide_aware,
             detection=Detection.from_dict(d.get("detection", {}) or {}),
             optimizer=Optimizer.from_dict(d.get("optimizer", {}) or {}),
             sweeps=Sweeps.from_dict(d.get("sweeps", {}) or {}),
@@ -1062,21 +1073,23 @@ class SiteConfig:
         d = self.analysis.detection
         return d.individuals_per_source * d.sample_volume_m3
 
-    def statistic(self) -> StatsSpec:
-        """The statistic the analysis should read.
+    def statistic(self, name: str | None = None) -> StatsSpec:
+        """The statistic called `name`, or by default the one the analysis reads.
 
         With one statistic defined, that one. With several, `analysis.statistic`
         must name which - guessing would silently analyse the wrong field, and
         auckland v3 deliberately carries a 2D and a 3D statistic at once.
         """
-        if self.analysis.statistic is not None:
+        wanted = name if name is not None else self.analysis.statistic
+        if wanted is not None:
             for spec in self.stats:
-                if spec.name == self.analysis.statistic:
+                if spec.name == wanted:
                     return spec
             known = ", ".join(s.name for s in self.stats)
+            where = "statistic" if name is not None else "analysis.statistic"
             raise ConfigError(
-                f"analysis.statistic: {self.analysis.statistic!r} is not defined by this "
-                f"config. Known statistics: {known}")
+                f"{where}: {wanted!r} is not defined by this config. "
+                f"Known statistics: {known}")
         if len(self.stats) == 1:
             return self.stats[0]
         known = ", ".join(s.name for s in self.stats)
@@ -1221,11 +1234,11 @@ class HindcastSource:
     connectivity (e.g. the EMERGE Adriatic/Venice ones): the SHYFEM `.grd` grid
     file, passed to OceanTracker's reader, which rebuilds the triangles from it.
 
-    `reader_type` (`schism` or `shyfem`) is read by one thing only: the
-    release-point `min_flooded_fraction` mask, which is the one step that reads
-    wet/dry state from the files directly instead of through OceanTracker. Unset,
-    the format is detected from the variables in the first file. OceanTracker
-    itself always detects the format on its own.
+    `reader_type` (`schism` or `shyfem`) is read by the two steps that read the
+    files directly instead of through OceanTracker: the release-point
+    `min_flooded_fraction` mask (wet/dry state) and the tide-aware volumes in
+    `condense` (water level). Unset, the format is detected from the variables
+    in the first file. OceanTracker itself always detects the format on its own.
     """
 
     name: str

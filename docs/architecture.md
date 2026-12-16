@@ -10,7 +10,7 @@ How an experiment goes from a config file to a paper figure.
 | 2 | **Mesh** | `edna mesh` | `mesh.py` | the hindcast's grid, cached once per machine |
 | 3 | **Release points** | `edna points` | `pipeline.py`, `release_points.py` | cached Lloyd-relaxed point set (CSV) + diagnostic figure |
 | 4 | **Model** | `edna submit` / `edna run` | `backends.py`, `params.py` | one OceanTracker chunk per release group |
-| 5 | **Condense** | `edna condense` | `condense.py` | one portable netCDF per run |
+| 5 | **Condense** | `edna condense` | `condense.py`, `water_level.py` | one portable netCDF per statistic |
 | 6 | **Analysis** | `edna figures` | `detection.py` and `analysis.py` (science), `figures.py` | detectability map, footprint and coverage plots, `summary.json` |
 
 All modules are under `src/edna_sampling/`.
@@ -20,7 +20,7 @@ All modules are under `src/edna_sampling/`.
 Stages 1-4 need OceanTracker and the hindcast, and run where the data is.
 Stages 5-6 need numpy, scipy, xarray and matplotlib, and run on a laptop.
 `edna condense` is the hinge: it turns 6-150 GB of chunk directories into one
-file of 130-160 MB that opens with plain `xarray`.
+file of 130-160 MB per statistic that opens with plain `xarray`.
 
 OceanTracker is a core dependency, so both halves install together — the
 boundary is about where the work runs, not about what is installed. It still
@@ -68,7 +68,7 @@ flowchart TD
 
     subgraph ana["5-6 · Condense and analyse"]
         CON["edna condense<br/><i>the desktop/HPC hinge</i>"]
-        NC[("&lt;run_name&gt;_condensed.nc<br/><i>130-160 MB, plain xarray</i>")]
+        NC[("&lt;run_name&gt;_&lt;statistic&gt;_condensed.nc<br/><i>130-160 MB each, plain xarray</i>")]
         FIGS["edna figures"]
         RES[("detectability map, footprint,<br/>coverage curve, summary.json")]
     end
@@ -83,6 +83,7 @@ flowchart TD
     MESHC --> PTS
     POLY --> PTS
     HC -->|flooded fraction| PTS
+    HC -->|water level| CON
     PTS --> CACHE
     PTS --> FIG
     SITE --> SUB
@@ -184,15 +185,32 @@ second.
 
 ### 5 · Condense
 
-`condense` reduces each chunk's statistic to the one sizeable quantity the
+`condense` reduces each statistic of a run to the one sizeable quantity the
 analysis reads — `conc_vert_avg(time, release_group, y, x)` — and carries the
-grid, effective volumes, cell depths and provenance alongside. The field is ~99%
-zeros, so it compresses to ~50 MB against 2.5 GB dense.
+grid, effective volumes, cell depths, each group's source index and provenance
+alongside. Each statistic gets its own product, on its own grid, so a run with a
+full-column and a near-seabed statistic gives two. The field is ~99% zeros, so
+it compresses to ~50 MB against 2.5 GB dense.
 
-A `gridded_2d` statistic already counts particles in the tow window; a
+It is written one release group at a time into netCDF chunks of one
+(time, group) slab, which keeps memory at a few grids however many sources the
+run has, lets a model chunk hold several sources, and suits the analysis, which
+reads one time step across all sources. The file is written as `.partial` and
+renamed once complete.
+
+A `gridded_2d` statistic already counts particles in its vertical window; a
 `gridded_3d` one is summed over the window's layers first. Both are then divided
-by the same effective volume, so a 3D and a 2D run of the same experiment
-produce directly comparable products. See docs/2d-stats-assessment.md.
+by the volume of water in that window (`VerticalWindow`: the whole column, a
+band below the surface or above the bed, or a fixed z range), so a 3D and a 2D
+run of the same experiment produce directly comparable products.
+
+The volume is sampled at sub-points of each cell on the model's own triangles,
+and by default follows the tide: `water_level.py` reads the surface elevation at
+the output times from the hindcast (SCHISM `elev`, SHYFEM `water_level`; times
+decoded the way OceanTracker decodes them, ignoring any time-zone suffix), so the
+whole column is H + η thick and a layer is cut off where the water ends. That is
+the second place this package reads a hindcast directly; `analysis.tide_aware:
+false` turns it off.
 
 ### 6 · Analysis and figures
 

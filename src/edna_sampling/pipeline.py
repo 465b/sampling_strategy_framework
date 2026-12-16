@@ -98,6 +98,7 @@ def ensure_release_points(
     which is why the result is cached rather than recomputed per job.
     """
     site.validate_inputs(profile)
+    analysed = site.statistic()          # fails before modelling if ambiguous
     cache = release_points_path(site)
 
     if cache.exists() and not force:
@@ -318,7 +319,7 @@ def run_all(
     ignore_manifest: bool = False,
     subsample: int = 5,
     policy: str = "weight",
-    condensed_out: Path | None = None,
+    condensed_dir: Path | None = None,
     figures_out: Path | None = None,
     time_index: int | None = None,
     echo=print,
@@ -339,15 +340,22 @@ def run_all(
     the failure is worth more than the artifact. Re-run with `resume=True` once
     the cause is fixed.
 
-    Returns {'chunks', 'condensed', 'figures', 'results'}; `figures` and
-    `results` are what `write_figures` and `site_results` produced.
+    Every statistic is condensed, each to its own product (in `condensed_dir`
+    if given, else beside the run output); the figures are made from the one
+    the analysis reads (`analysis.statistic`).
+
+    Returns {'chunks', 'condensed', 'products', 'figures', 'results'}:
+    `condensed` is the analysed statistic's product, `products` every one
+    written, and `figures` and `results` what `write_figures` and
+    `site_results` produced.
     """
     from edna_sampling.backends import incomplete_chunks, submit_local
-    from edna_sampling.condense import condense, open_condensed
+    from edna_sampling.condense import condense_all, open_condensed
     from edna_sampling.figures import site_results, write_figures
     from edna_sampling.manifest import check_manifest, write_manifest
 
     site.validate_inputs(profile)
+    analysed = site.statistic()          # fails before modelling if ambiguous
     cache = release_points_path(site)
     if not cache.exists():
         raise ConfigError(
@@ -382,17 +390,19 @@ def run_all(
             )
 
     # ---- 2. condense ---------------------------------------------------
-    spec = site.statistic()
-    echo(f"{site.run_name}: condensing {spec.name} ({spec.kind})")
-    condensed = condense(site, profile, out=condensed_out, subsample=subsample,
-                         policy=policy, echo=echo)
-    echo(f"  wrote {condensed}  ({condensed.stat().st_size / 1e6:.1f} MB)")
+    echo(f"{site.run_name}: condensing {', '.join(s.name for s in site.stats)}")
+    products = condense_all(site, profile, out_dir=condensed_dir, subsample=subsample,
+                            policy=policy, echo=echo)
+    for p in products:
+        echo(f"  wrote {p}  ({p.stat().st_size / 1e6:.1f} MB)")
+    condensed = products[[s.name for s in site.stats].index(analysed.name)]
 
     # ---- 3. figures ----------------------------------------------------
     a = site.analysis
-    # beside whatever was actually written, so --condensed-out carries the
+    # beside whatever was actually written, so --condensed-dir carries the
     # figures with it - the same default `edna figures` uses
-    out_dir = Path(figures_out) if figures_out is not None else condensed.parent / "figures"
+    out_dir = (Path(figures_out) if figures_out is not None
+               else condensed.parent / "figures" / analysed.name)
     ds = open_condensed(condensed)
     try:
         results = site_results(
@@ -413,5 +423,5 @@ def run_all(
     for p in written:
         echo(f"  wrote {p}")
 
-    return {"chunks": result, "condensed": condensed,
+    return {"chunks": result, "condensed": condensed, "products": products,
             "figures": written, "results": results}

@@ -171,12 +171,27 @@ analysis does not need. `condense` turns them into a single file smaller file th
 edna condense <config> --profile <profile>
 ```
 
-It writes `<run>_condensed.nc` a vertical averaged (either full depth, or tow-window) concentration field, the effective volumes, the grid, and the run's provenance.
+It writes one `<run>_<statistic>_condensed.nc` per statistic: the concentration
+averaged over the water that statistic counted in (the whole column, a near-surface
+or near-bed layer, or a fixed depth range), the effective volumes it was divided
+by, the grid, and the run's provenance. Pick statistics with `--statistic NAME`
+(repeatable).
+
+The volumes follow the tide: with `analysis.tide_aware: true` (the default) the
+water level at each output time is read from the hindcast (SCHISM `elev` or
+SHYFEM `water_level`), so the whole column is H + η thick rather than H, and a
+near-bed layer is cut off where the water is shallower than the layer. That needs
+the hindcast on the machine that condenses; `--tide off` or
+`analysis.tide_aware: false` uses the still-water depth instead.
+
+The concentration field is written one source at a time, so condensing needs
+memory for a few grids, not for the whole run, and a chunk may hold several
+sources (`chunking.release_groups_per_chunk`).
 
 Then figures, from that file alone:
 
 ```bash
-edna figures <config> --condensed <run>_condensed.nc
+edna figures <config> --condensed <run>_<statistic>_condensed.nc
 ```
 
 That produces a detectability map with the chosen stations marked, a footprint
@@ -228,7 +243,7 @@ points, generated = ensure_release_points(site, profile)
 for chunk in range(1, site.n_chunks + 1):
     run_chunk(site, profile, chunk)
 
-# edna condense
+# edna condense - the statistic the analysis reads; condense_all does every one
 product = condense(site, profile)
 
 # edna figures
@@ -244,7 +259,7 @@ try:
         random_seed=analysis.optimizer.random_seed,
         k_max=analysis.sweeps.n_stations_max,
     )
-    write_figures(ds, results, product.parent / "figures")
+    write_figures(ds, results, product.parent / "figures" / site.statistic().name)
 finally:
     ds.close()
 
@@ -420,9 +435,9 @@ loop wants.
 
 ```console
 $ edna condense examples/cape_rodney/config.yml --profile desktop
-v00_cape_rodney: condensing around_cape_rodney_2D (gridded_2d)
-  tow window whole column, effective volume at 5x5 sub-points, policy weight
-  wrote /.../v00_cape_rodney_condensed.nc  (33.1 MB)
+v00_cape_rodney: condensing around_cape_rodney_2D
+  around_cape_rodney_2D: whole column, tide-aware volume at 5x5 sub-points, policy weight; 100 release group(s) in 100 chunk(s)
+  wrote /.../v00_cape_rodney_around_cape_rodney_2D_condensed.nc  (33.1 MB)
 ```
 
 **7. Figures.** From the condensed file alone — copy it to a laptop and run the
@@ -430,14 +445,14 @@ same command there with `--condensed`.
 
 ```console
 $ edna figures examples/cape_rodney/config.yml --profile desktop
-v00_cape_rodney: reading v00_cape_rodney_condensed.nc
+v00_cape_rodney: reading v00_cape_rodney_around_cape_rodney_2D_condensed.nc
   61/100 sources (61.0%) from 3 station(s) at t=17
     station  174.82421, -36.28272   +34 sources
     station  174.82021, -36.29812   +18 sources
     station  174.82261, -36.27632   +9 sources
-  wrote /.../figures/detectability_map.png
-  wrote /.../figures/footprint_timeseries.png
-  wrote /.../figures/coverage_curve.png
+  wrote /.../figures/around_cape_rodney_2D/detectability_map.png
+  wrote /.../figures/around_cape_rodney_2D/footprint_timeseries.png
+  wrote /.../figures/around_cape_rodney_2D/coverage_curve.png
   wrote /.../figures/summary.json
 ```
 

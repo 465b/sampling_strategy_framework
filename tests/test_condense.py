@@ -9,7 +9,8 @@ import math
 import numpy as np
 import pytest
 
-from edna_sampling.condense import FORMAT_VERSION, _read_chunk, _tow_depth, effective_volume
+from edna_sampling.condense import (FORMAT_VERSION, VerticalWindow, _read_chunk,
+                                    effective_volume, vertical_window)
 from edna_sampling.config import ConfigError, StatsSpec
 
 
@@ -98,7 +99,7 @@ def test_unknown_partial_cell_policy_is_rejected(policy, match):
         _one_cell(x, y, tris, wd, tow=19.0, policy=policy)
 
 
-# --- the tow window is read from whichever statistic kind is configured ------
+# --- the vertical window is read from whichever statistic kind is configured --
 
 def _spec(**kw):
     base = dict(name="s", kind="gridded_2d", grid_center=(0.0, 0.0), rows=2, cols=2,
@@ -107,36 +108,128 @@ def _spec(**kw):
     return StatsSpec(**base)
 
 
-def test_tow_depth_of_a_2d_statistic_is_its_near_seasurface():
-    assert _tow_depth(_spec(near_seasurface=19.0)) == 19.0
+def _spec_3d(mode="surface", z_min=0.0, z_max=20.0, layers=20):
+    return _spec(kind="gridded_3d", layers=layers, z_min=z_min, z_max=z_max,
+                 vertical_range_measured_relative_to=mode)
 
 
-def test_tow_depth_of_a_3d_statistic_is_all_its_layers_by_default():
-    spec = _spec(kind="gridded_3d", layers=20, z_min=0.0, z_max=20.0,
-                 vertical_range_measured_relative_to="surface")
-    assert _tow_depth(spec) == 20.0
+def test_window_of_a_2d_statistic_is_its_near_seasurface():
+    assert vertical_window(_spec(near_seasurface=19.0)) == VerticalWindow("surface", 0, 19)
 
 
-def test_tow_depth_of_a_3d_statistic_leaves_out_the_dropped_layers():
-    """20 layers over 0-20 m, the last one dropped (`analysis.drop_last_layers:
-    1`) -> layers 0..18 -> 19 m, matching a 2D statistic with a 19 m window.
-    This equality is what lets a 3D run and its 2D twin be compared."""
-    spec = _spec(kind="gridded_3d", layers=20, z_min=0.0, z_max=20.0,
-                 vertical_range_measured_relative_to="surface")
-    assert _tow_depth(spec, drop_last_layers=1) == 19.0
-    with pytest.raises(ConfigError, match="leaves no layer"):
-        _tow_depth(spec, drop_last_layers=20)
+def test_window_of_a_2d_statistic_is_its_near_seabed():
+    assert vertical_window(_spec(near_seabed=4.0)) == VerticalWindow("bed", 0, 4)
+
+
+def test_window_of_a_2d_statistic_is_its_z_range():
+    """This used to fall through to the whole column, so a z_range statistic was
+    divided by the full depth rather than by the slice it counted in."""
+    assert vertical_window(_spec(z_range=(-10.0, -2.0))) == VerticalWindow("geoid", -10, -2)
 
 
 def test_a_2d_statistic_with_no_vertical_selection_is_a_whole_column_tow():
-    """Both shipped examples are like this: a gridded_2d with no
-    near_seasurface/near_seabed counts every particle in the column, so the
-    window is unbounded and the effective volume is the full column depth."""
-    assert _tow_depth(_spec()) == math.inf
+    """A gridded_2d with no near_seasurface/near_seabed/z_range counts every
+    particle in the column, so the window is the full column depth."""
+    w = vertical_window(_spec())
+    assert w.reference == "column"
+    assert w.full_thickness == math.inf
 
 
-def test_tow_depth_of_a_2d_statistic_is_its_near_seabed():
-    assert _tow_depth(_spec(near_seabed=4.0)) == 4.0
+def test_window_of_a_3d_statistic_is_all_its_layers_by_default():
+    assert vertical_window(_spec_3d()).full_thickness == 20.0
+
+
+def test_window_of_a_3d_statistic_leaves_out_the_dropped_layers():
+    """20 layers over 0-20 m, the last one dropped (`analysis.drop_last_layers:
+    1`) -> layers 0..18 -> 19 m, matching a 2D statistic with a 19 m window.
+    This equality is what lets a 3D run and its 2D twin be compared."""
+    assert vertical_window(_spec_3d(), drop_last_layers=1) == VerticalWindow("surface", 0, 19)
+    with pytest.raises(ConfigError, match="leaves no layer"):
+        vertical_window(_spec_3d(), drop_last_layers=20)
+
+
+@pytest.mark.parametrize("mode,reference,expected", [
+    ("surface", "surface", (2.0, 7.0)),     # 2-7 m below the surface
+    ("bottom", "bed", (2.0, 7.0)),          # 2-7 m above the bed
+    ("geoid", "geoid", (-8.0, -3.0)),       # z -8 to -3
+])
+def test_window_of_a_3d_statistic_is_in_its_own_frame(mode, reference, expected):
+    """Layer 0 sits at z_min in every frame, so the kept layers start there."""
+    z_min, z_max = (2.0, 12.0) if mode != "geoid" else (-8.0, 2.0)
+    w = vertical_window(_spec_3d(mode, z_min, z_max, layers=10), drop_last_layers=5)
+    assert (w.reference, w.lo, w.hi) == (reference, *expected)
+
+
+# --- the thickness of water in a window, with and without tide ---------------
+
+def test_whole_column_follows_the_tide():
+    w = VerticalWindow("column")
+    assert w.thickness(10.0, 1.5) == pytest.approx(11.5)
+    assert w.thickness(10.0, -1.5) == pytest.approx(8.5)
+    assert w.thickness(1.0, -2.0) == 0.0            # dry: never negative
+
+
+@pytest.mark.parametrize("reference", ["surface", "bed"])
+def test_a_window_from_the_surface_or_bed_is_cut_off_where_the_water_ends(reference):
+    """The near-seabed check: a 2 m layer is 2 m wherever the water is deeper, and
+    only as thick as the water where it is not - at low tide that is less."""
+    w = VerticalWindow(reference, 0.0, 2.0)
+    assert w.thickness(10.0, 0.0) == pytest.approx(2.0)
+    assert w.thickness(1.5, 0.3) == pytest.approx(1.8)
+    assert w.thickness(1.5, -0.3) == pytest.approx(1.2)
+    # a band starting below the surface / above the bed
+    assert VerticalWindow(reference, 1.0, 3.0).thickness(2.5, 0.0) == pytest.approx(1.5)
+
+
+def test_a_fixed_z_window_is_the_overlap_with_the_water():
+    w = VerticalWindow("geoid", -10.0, -2.0)
+    assert w.thickness(20.0, 0.5) == pytest.approx(8.0)     # whole slice submerged
+    assert w.thickness(5.0, 0.0) == pytest.approx(3.0)      # bed at -5 cuts it
+    assert w.thickness(20.0, -3.0) == pytest.approx(7.0)    # surface at -3 cuts it
+    assert w.thickness(1.0, 0.0) == 0.0                     # bed above the slice
+
+
+def test_a_float_window_is_a_tow_below_the_surface():
+    x, y, tris, wd = _flat_mesh(100.0)
+    assert _one_cell(x, y, tris, wd, tow=19.0)[0] == pytest.approx(
+        _one_cell(x, y, tris, wd, tow=VerticalWindow("surface", 0.0, 19.0))[0])
+
+
+def test_a_water_level_gives_a_volume_per_time():
+    x, y, tris, wd = _flat_mesh(12.0)
+    eta = np.array([np.full(x.size, 0.5), np.full(x.size, -1.0)])
+    vol, inside = effective_volume([0.0], [0.0], np.array([[4.0]]), x, y, tris, wd,
+                                   VerticalWindow("column"), water_level=eta)
+    assert vol.shape == (2, 1, 1)
+    assert vol[:, 0, 0] == pytest.approx([4.0 * 12.5, 4.0 * 11.0])
+    near_bed, _ = effective_volume([0.0], [0.0], np.array([[4.0]]), x, y, tris, wd,
+                                   VerticalWindow("bed", 0.0, 2.0), water_level=eta)
+    assert near_bed[:, 0, 0] == pytest.approx([8.0, 8.0])
+
+
+def test_a_varying_water_level_is_averaged_over_the_cell():
+    """The surface is interpolated at the same sub-points as the bathymetry, so a
+    cell gets its mean water level, not the one at its centre. Here the surface
+    has a kink at the centre of the cell at x = 1, where it is 0."""
+    x, y, tris, wd = _flat_mesh(12.0, half=10.0, n=21)
+    eta = (0.5 * np.abs(x - 1.0))[np.newaxis, :]
+    vol, _ = effective_volume([-1.0, 1.0], [0.0], np.array([[4.0, 4.0]]), x, y, tris, wd,
+                              VerticalWindow("column"), water_level=eta, subsample=9)
+    offsets = 2.0 * ((np.arange(9) + 0.5) / 9 - 0.5)
+    mean_eta = 0.5 * np.abs(offsets).mean()
+    assert vol[0, 0, 1] == pytest.approx(4.0 * (12.0 + mean_eta), rel=1e-9)
+    assert mean_eta > 0.2                           # the centre value would be 0
+
+
+def test_drop_policy_follows_the_tide():
+    """A 2 m near-bed window in 2.5 m of water is full at high water and not at
+    low water, so `drop` keeps the cell at one time only."""
+    x, y, tris, wd = _flat_mesh(2.5)
+    eta = np.array([np.full(x.size, 0.0), np.full(x.size, -1.0)])
+    vol, _ = effective_volume([0.0], [0.0], np.array([[4.0]]), x, y, tris, wd,
+                              VerticalWindow("bed", 0.0, 2.0), water_level=eta,
+                              policy="drop")
+    assert vol[:, 0, 0] == pytest.approx([8.0, 0.0])
 
 
 def test_an_unbounded_window_gives_the_full_column_volume():
@@ -200,14 +293,15 @@ def test_copies_mode_reads_the_summed_copies(tmp_path):
     count = np.ones((2, 1, 2, 2))
     copies = np.full((2, 1, 2, 2), 937.0)       # particles have lost copies
     p = _stats_file(tmp_path / "s.nc", count, copies)
-    chunk = _read_chunk(p, _spec_2d(), "sum_dna_copies", copies_per_particle=1000)
-    assert np.all(chunk.counts == 937.0)
+    counts = _read_chunk(p, _spec_2d(), "sum_dna_copies", copies_per_particle=1000)
+    assert counts.shape == (2, 1, 2, 2)
+    assert np.all(counts == 937.0)
 
 
 def test_particles_mode_scales_counts_to_copies(tmp_path):
     p = _stats_file(tmp_path / "s.nc", np.full((2, 1, 2, 2), 3.0))
-    chunk = _read_chunk(p, _spec_2d(), "count", copies_per_particle=1000)
-    assert np.all(chunk.counts == 3000.0)
+    counts = _read_chunk(p, _spec_2d(), "count", copies_per_particle=1000)
+    assert np.all(counts == 3000.0)
 
 
 def test_a_chunk_from_the_other_decay_mode_is_named(tmp_path):
@@ -228,5 +322,13 @@ def test_a_3d_chunk_is_summed_over_the_layers_not_dropped(tmp_path):
                                 "rows": 2, "cols": 2, "span": [1, 1], "layers": 4,
                                 "z_min": 0, "z_max": 4,
                                 "vertical_range_measured_relative_to": "surface"}, 0)
-    assert np.all(_read_chunk(p, spec, "count").counts == 1111.0)
-    assert np.all(_read_chunk(p, spec, "count", drop_last_layers=1).counts == 111.0)
+    assert np.all(_read_chunk(p, spec, "count") == 1111.0)
+    assert np.all(_read_chunk(p, spec, "count", drop_last_layers=1) == 111.0)
+
+
+def test_a_chunk_with_several_groups_keeps_them_apart(tmp_path):
+    count = np.stack([np.full((2, 2, 2), 1.0), np.full((2, 2, 2), 5.0)], axis=1)
+    p = _stats_file(tmp_path / "s.nc", count)
+    counts = _read_chunk(p, _spec_2d(), "count", copies_per_particle=10)
+    assert counts.shape == (2, 2, 2, 2)
+    assert np.all(counts[:, 0] == 10.0) and np.all(counts[:, 1] == 50.0)

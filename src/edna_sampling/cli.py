@@ -7,7 +7,7 @@
     edna run    <config>  --profile P --chunk N   run one chunk
     edna submit <config>  --profile P             launch every chunk locally
     edna status <config>  --profile P             how far along a run is
-    edna condense <config> --profile P            chunks -> one portable netCDF
+    edna condense <config> --profile P            chunks -> a portable netCDF per statistic
     edna figures  <config> --profile P            figures + derived numbers
     edna all      <config> --profile P            submit + condense + figures
 
@@ -120,12 +120,16 @@ def _cmd_info(args) -> int:
             mode = f" [top {s.near_seasurface:g} m below surface]"
         elif s.near_seabed is not None:
             mode = f" [within {s.near_seabed:g} m of seabed]"
+        elif s.z_range is not None:
+            mode = f" [z {s.z_range[0]:g} to {s.z_range[1]:g} m relative to mean water level]"
         else:
             mode = " [whole column]"
         chosen = " <- analysed" if (len(site.stats) > 1 and s.name == site.analysis.statistic) else ""
         print(f"stats        {s.name}  {s.kind}  {detail}{mode}{chosen}")
 
     a = site.analysis
+    print(f"condense     {'tide-aware' if a.tide_aware else 'still-water'} volumes, "
+          f"one product per statistic")
     print(f"detection    {a.detection.comparison} {a.detection.threshold_copies:g} copies in "
           f"{site.filtered_volume:g} m3 filtered "
           f"({a.detection.individuals_per_source:g} individuals x "
@@ -244,6 +248,10 @@ def _cmd_figures(args) -> int:
     from edna_sampling.figures import site_results, write_figures
 
     site = SiteConfig.load(args.config)
+    # with --condensed the file says which statistic it holds; only an explicit
+    # --statistic is checked against it
+    wanted = (site.statistic(args.statistic).name
+              if args.statistic is not None or not args.condensed else None)
     if args.condensed:
         # The point of the condensed product is that it travels: rsync it to a
         # laptop that has no hindcast and no output_root and make figures there.
@@ -254,7 +262,7 @@ def _cmd_figures(args) -> int:
             raise ConfigError(f"no condensed product at {source}")
     else:
         profile = _resolve_profile(args.profile)
-        source = condensed_path(site, profile)
+        source = condensed_path(site, profile, wanted)
         if not source.is_file():
             raise ConfigError(
                 f"no condensed product at {source}\n"
@@ -263,6 +271,9 @@ def _cmd_figures(args) -> int:
     a = site.analysis
     ds = open_condensed(source)
     try:
+        held = str(ds.attrs.get("statistic", wanted))
+        if wanted is not None and held != wanted:
+            raise ConfigError(f"{source} holds statistic {held!r}, not {wanted!r}")
         print(f"{site.run_name}: reading {source.name}")
         results = site_results(
             ds, filtered_volume=site.filtered_volume,
@@ -272,7 +283,8 @@ def _cmd_figures(args) -> int:
             comparison=a.detection.comparison,
             optimizer_options=a.optimizer.options,
             time_index=args.time_index)
-        out = Path(args.out) if args.out else source.parent / "figures"
+        out = (Path(args.out) if args.out
+               else source.parent / "figures" / held)
         written = write_figures(ds, results, out)
     finally:
         ds.close()
@@ -294,16 +306,17 @@ def _cmd_figures(args) -> int:
 
 
 def _cmd_condense(args) -> int:
-    from edna_sampling.condense import condense
+    from edna_sampling.condense import condense_all
 
     site = SiteConfig.load(args.config)
     profile = _resolve_profile(args.profile)
-    spec = site.statistic()          # fails early if the config is ambiguous
-    print(f"{site.run_name}: condensing {spec.name} ({spec.kind})")
-    out = condense(site, profile, out=args.out, subsample=args.subsample,
-                   policy=args.partial_cells)
-    size_mb = out.stat().st_size / 1e6
-    print(f"  wrote {out}  ({size_mb:.1f} MB)")
+    names = args.statistic or [s.name for s in site.stats]
+    print(f"{site.run_name}: condensing {', '.join(names)}")
+    tide = None if args.tide is None else args.tide == "on"
+    for out in condense_all(site, profile, names, out_dir=args.out_dir,
+                            subsample=args.subsample, policy=args.partial_cells,
+                            tide_aware=tide):
+        print(f"  wrote {out}  ({out.stat().st_size / 1e6:.1f} MB)")
     return 0
 
 
@@ -420,7 +433,7 @@ def _cmd_all(args) -> int:
             chunks=chunks, resume=args.resume, n_parallel=args.n_parallel,
             verbose=args.verbose, ignore_manifest=args.ignore_manifest,
             subsample=args.subsample, policy=args.partial_cells,
-            condensed_out=args.condensed_out, figures_out=args.figures_out,
+            condensed_dir=args.condensed_dir, figures_out=args.figures_out,
             time_index=args.time_index)
     return 0
 
@@ -466,9 +479,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.set_defaults(func=_cmd_run)
 
     p_condense = add_common(sub.add_parser(
-        "condense", help="stitch a run's chunks into one portable netCDF"))
-    p_condense.add_argument("--out", type=Path, default=None,
-                            help="write here instead of beside the run output")
+        "condense", help="stitch a run's chunks into a portable netCDF per statistic"))
+    p_condense.add_argument("--statistic", action="append", default=None,
+                            help="condense only this statistic (repeatable; default: "
+                                 "every statistic in the config)")
+    p_condense.add_argument("--out-dir", type=Path, default=None,
+                            help="write into this directory instead of beside the run "
+                                 "output")
+    p_condense.add_argument("--tide", choices=("on", "off"), default=None,
+                            help="override analysis.tide_aware: divide by the volume at "
+                                 "the hindcast's water level (on) or at still water (off)")
     p_condense.add_argument("--subsample", type=int, default=5,
                             help="sub-points per stats cell for the effective-volume "
                                  "calculation (default 5)")
@@ -481,8 +501,10 @@ def build_parser() -> argparse.ArgumentParser:
         "figures", help="figures and derived numbers from a condensed product"))
     p_figures.add_argument("--condensed", type=Path, default=None,
                            help="read this file instead of the run's own")
+    p_figures.add_argument("--statistic", default=None,
+                           help="analyse this statistic instead of analysis.statistic")
     p_figures.add_argument("--out", type=Path, default=None,
-                           help="write here instead of <run output>/figures/")
+                           help="write here instead of <run output>/figures/<statistic>/")
     p_figures.add_argument("--time-index", type=int, default=None,
                            help="snapshot to choose stations on (default: the time "
                                 "with the largest mean footprint)")
@@ -535,11 +557,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_all.add_argument("--partial-cells", choices=("weight", "drop"), default="weight",
                        help="part-land cells: down-weight by wet fraction (default) "
                             "or drop entirely")
-    p_all.add_argument("--condensed-out", type=Path, default=None,
-                       help="write the condensed product here instead of beside "
-                            "the run output")
+    p_all.add_argument("--condensed-dir", type=Path, default=None,
+                       help="write the condensed products into this directory "
+                            "instead of beside the run output")
     p_all.add_argument("--figures-out", type=Path, default=None,
-                       help="write figures here instead of <run output>/figures/")
+                       help="write figures here instead of "
+                            "<run output>/figures/<statistic>/")
     p_all.add_argument("--time-index", type=int, default=None,
                        help="snapshot to choose stations on (default: the time "
                             "with the largest mean footprint)")

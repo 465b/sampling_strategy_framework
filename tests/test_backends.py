@@ -218,3 +218,19 @@ def test_parallel_chunks_without_a_thread_count_are_warned_about(small_site, pro
     assert any("sets no `processors`" in line for line in said)
     said, _ = _run(small_site, prof, [1], monkeypatch, n_parallel=1)
     assert not any("processors" in line for line in said)
+
+
+def test_a_statistic_is_not_mistaken_for_one_whose_name_ends_in_it(small_site, prof):
+    """`stats_*full.nc` would also match `near_full`'s file. The statistics file
+    is found by its exact name, so a chunk missing `full` is still partial."""
+    from edna_sampling.backends import stats_file
+
+    d = chunk_dir(small_site, prof, 1)
+    d.mkdir(parents=True)
+    near = d / "stats_gridded_time_2D_001_near_full.nc"
+    near.write_text("")
+    assert stats_file(d, "full") is None
+    assert stats_file(d, "near_full") == near
+    own = d / "stats_gridded_time_2D_000_full.nc"
+    own.write_text("")
+    assert stats_file(d, "full") == own

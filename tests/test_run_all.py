@@ -41,12 +41,13 @@ def stub_stages(monkeypatch, tmp_path):
         calls.append(("submit", list(chunks)))
         return _Result(failed=state["failed"])
 
-    def fake_condense(site, profile, *, out=None, **kw):
-        calls.append(("condense", out))
-        if out is None:
-            return condensed
-        Path(out).write_bytes(b"x" * 2048)      # run_all reports its size
-        return Path(out)
+    def fake_condense_all(site, profile, statistics=None, *, out_dir=None, **kw):
+        calls.append(("condense", out_dir))
+        if out_dir is None:
+            return [condensed]
+        out = Path(out_dir) / condensed.name
+        out.write_bytes(b"x" * 2048)            # run_all reports its size
+        return [out]
 
     def fake_figures(ds, results, out_dir, **kw):
         calls.append(("figures", Path(out_dir)))
@@ -55,7 +56,7 @@ def stub_stages(monkeypatch, tmp_path):
     state = {"failed": []}
     monkeypatch.setattr(backends, "submit_local", fake_submit)
     monkeypatch.setattr(backends, "incomplete_chunks", lambda s, p: state.get("incomplete", []))
-    monkeypatch.setattr(condense_mod, "condense", fake_condense)
+    monkeypatch.setattr(condense_mod, "condense_all", fake_condense_all)
     monkeypatch.setattr(condense_mod, "open_condensed", lambda p: _FakeDS())
     monkeypatch.setattr(figures_mod, "write_figures", fake_figures)
     monkeypatch.setattr(figures_mod, "site_results", lambda ds, **kw: {
@@ -84,7 +85,8 @@ def test_the_three_stages_run_in_order(stub_stages, cape_sandbox, sandbox_profil
     assert [c[0] for c in calls] == ["submit", "condense", "figures"]
     assert calls[0][1] == list(range(1, site.n_chunks + 1))
     assert out["condensed"] == condensed
-    assert out["figures"] == [condensed.parent / "figures" / "map.png"]
+    assert out["products"] == [condensed]
+    assert out["figures"] == [condensed.parent / "figures" / site.statistic().name / "map.png"]
     assert out["results"]["sources_covered"] == 3
 
 
@@ -130,15 +132,16 @@ def test_an_explicit_chunk_selection_is_passed_through(stub_stages, cape_sandbox
 
 def test_figures_land_beside_the_condensed_product(stub_stages, cape_sandbox,  # noqa: F811
                                                    sandbox_profile, tmp_path):
-    """So that `--condensed-out elsewhere/` carries its figures with it."""
+    """So that `--condensed-dir elsewhere/` carries its figures with it."""
     calls, _, _ = stub_stages
     site, profile = _load(cape_sandbox, sandbox_profile)
-    elsewhere = tmp_path / "elsewhere" / "c.nc"
-    elsewhere.parent.mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
 
-    run_all(site, profile, condensed_out=elsewhere, echo=lambda *a: None)
+    run_all(site, profile, condensed_dir=elsewhere, echo=lambda *a: None)
 
-    assert calls[2] == ("figures", elsewhere.parent / "figures")
+    assert calls[1] == ("condense", elsewhere)
+    assert calls[2] == ("figures", elsewhere / "figures" / site.statistic().name)
 
 
 def test_missing_release_points_names_the_command_that_makes_them(

@@ -325,7 +325,8 @@ stats:
 # [(n-1)k, nk), so the mapping is a property of this config rather than of the
 # order jobs happened to start.
 chunking:
-  # Sources per chunk. One is the default, and is what `condense` expects.
+  # Sources per chunk. `condense` reads any number; fewer chunks means fewer
+  # OceanTracker start-ups, more sources per chunk more memory per run.
   release_groups_per_chunk: 1           # default: 1
 
 # ---------------------------------------------------------------- analysis --
@@ -337,8 +338,9 @@ chunking:
 # model computes, so re-deciding a detection threshold must not invalidate a
 # finished 400-chunk run.
 analysis:
-  # Which `stats` entry to analyse. Required only when several are defined -
-  # as in this file.
+  # Which `stats` entry the figures analyse. Required only when several are
+  # defined - as in this file. `edna condense` condenses every one of them, and
+  # `edna figures --statistic NAME` analyses another.
   statistic: whole_column_2D            # default: null
 
   # For a gridded_3d statistic: how many of its last (highest-index) layers to
@@ -346,6 +348,12 @@ analysis:
   # surface those are the deepest, where a layer straddling the bed is part
   # seabed. Ignored for gridded_2d.
   drop_last_layers: 0                   # default: 0
+
+  # Divide by the volume of water at each output time, with the free surface
+  # read from the hindcast (SCHISM `elev`, SHYFEM `water_level`), instead of the
+  # still-water volume. Needs the hindcast where `edna condense` runs; override
+  # per call with `edna condense --tide on|off`.
+  tide_aware: true                      # default: true
 
   # When a sample counts as a detection:
   #     concentration [copies/m3] * filtered_volume [m3] > threshold_copies

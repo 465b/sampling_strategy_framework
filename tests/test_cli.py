@@ -215,3 +215,33 @@ def test_info_reports_the_derived_particle_buffer(capsys):
     out = capsys.readouterr().out
     assert "alive per source at the end of the run" in out
     assert "(derived)" in out
+
+
+def test_condense_wires_statistics_and_tide_through(monkeypatch, capsys, tmp_path,
+                                                     sandbox_profile, cape_sandbox):
+    import edna_sampling.condense as condense_mod
+
+    seen = {}
+
+    def fake(site, profile, statistics=None, *, out_dir=None, **kw):
+        seen.update(statistics=statistics, out_dir=out_dir, **kw)
+        p = tmp_path / "c.nc"
+        p.write_bytes(b"x")
+        return [p]
+
+    monkeypatch.setattr(condense_mod, "condense_all", fake)
+    assert main(["condense", cape_sandbox, "--profile", sandbox_profile,
+                 "--statistic", "a", "--statistic", "b", "--tide", "off",
+                 "--out-dir", str(tmp_path)]) == 0
+    assert seen["statistics"] == ["a", "b"]
+    assert seen["tide_aware"] is False
+    assert seen["out_dir"] == tmp_path
+
+    assert main(["condense", cape_sandbox, "--profile", sandbox_profile]) == 0
+    assert seen["tide_aware"] is None              # the config decides
+    assert len(seen["statistics"]) >= 1            # every statistic by default
+
+
+def test_figures_for_an_unknown_statistic_is_explained(capsys):
+    assert main(["figures", CAPE, "--statistic", "nope", "--condensed", "x.nc"]) == 2
+    assert "not defined" in capsys.readouterr().err

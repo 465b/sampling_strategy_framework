@@ -17,6 +17,7 @@ spec, which is what makes that practical.
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -29,7 +30,7 @@ from edna_sampling.params import chunk_run_name, root_output_dir
 
 __all__ = [
     "COMPLETE", "PARTIAL", "MISSING",
-    "chunk_dir", "chunk_state", "run_status", "incomplete_chunks",
+    "chunk_dir", "chunk_state", "stats_file", "run_status", "incomplete_chunks",
     "submit_local",
 ]
 
@@ -41,6 +42,19 @@ MISSING = "missing"
 def chunk_dir(site: SiteConfig, profile: MachineProfile, chunk_number: int) -> Path:
     """Directory OceanTracker writes one chunk into."""
     return root_output_dir(site, profile) / chunk_run_name(site, chunk_number)
+
+
+def stats_file(chunk: Path, name: str) -> Path | None:
+    """The statistics file of the statistic called `name` in one chunk directory,
+    or None.
+
+    OceanTracker names it `stats_<kind>_<NNN>_<name>.nc`. Matched exactly rather
+    than with a `stats_*<name>.nc` glob, which would also find the file of a
+    statistic whose name merely ends in `name` (`near_full` for `full`).
+    """
+    pattern = re.compile(r"stats_.+_\d{3}_" + re.escape(name) + r"\.nc")
+    matches = sorted(p for p in Path(chunk).glob("stats_*.nc") if pattern.fullmatch(p.name))
+    return matches[0] if matches else None
 
 
 def chunk_state(site: SiteConfig, profile: MachineProfile, chunk_number: int) -> str:
@@ -57,7 +71,7 @@ def chunk_state(site: SiteConfig, profile: MachineProfile, chunk_number: int) ->
     if not (d / "caseInfo.json").is_file():
         return PARTIAL
     for spec in site.stats:
-        if not any(d.glob(f"stats_*{spec.name}.nc")):
+        if stats_file(d, spec.name) is None:
             return PARTIAL
     return COMPLETE
 
