@@ -307,8 +307,7 @@ def derive_mesh(input_dir: Path, file_mask: str, out: Path, *,
         if grd_file_name is not None:
             reader_params["grd_file_name"] = str(grd_file_name)
         params = {
-            "root_output_dir": tmp,
-            "output_file_base": "mesh",
+            "run_output_dir": str(Path(tmp) / "mesh"),
             "time_step": 1.0,
             "max_run_duration": 1.0,       # must be > 0; no particles ever move
             "write_tracks": False,

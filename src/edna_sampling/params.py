@@ -182,8 +182,9 @@ def build_params(
         reader["grd_file_name"] = str(hindcast.grd_file_name)
 
     params: dict[str, Any] = {
-        "root_output_dir": str(out_dir),
-        "output_file_base": chunk_run_name(site, chunk_number),
+        # one directory per chunk; root_output_dir + output_file_base, which
+        # meant the same, are deprecated since oceantracker 0.5.3.12
+        "run_output_dir": str(out_dir / chunk_run_name(site, chunk_number)),
         "processors": model.processors,
         "particle_buffer_initial_size": int(
             site.particle_buffer_size * site.chunking.release_groups_per_chunk),

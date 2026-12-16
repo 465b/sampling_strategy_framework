@@ -212,7 +212,7 @@ def run_chunk(
     `dry_run` creates the output directory and returns without calling
     OceanTracker, which is enough to check paths and parameters.
     """
-    from edna_sampling.params import build_params, chunk_run_name
+    from edna_sampling.params import build_params
 
     site.validate_inputs(profile)
 
@@ -231,9 +231,8 @@ def run_chunk(
     points = np.loadtxt(cache, delimiter=",")
     params = build_params(site, profile, chunk_number, points)
 
-    out = Path(params["root_output_dir"]) / chunk_run_name(site, chunk_number)
+    out = Path(params["run_output_dir"])
     out.mkdir(parents=True, exist_ok=True)
-    params["root_output_dir"] = str(Path(params["root_output_dir"]))
 
     if echo:
         echo(f"{site.run_name}: chunk {chunk_number}/{site.n_chunks}, "

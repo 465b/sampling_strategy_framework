@@ -20,6 +20,18 @@ conda activate edna-sampling
 pip install -e .
 ```
 
+This needs OceanTracker 0.5.3.12 or later. Until that is on PyPI, install it
+from a local checkout of OceanTracker's `dev` branch before `pip install -e .`:
+
+```bash
+git clone -b dev https://github.com/oceantracker/oceantracker.git
+pip install -e ./oceantracker
+```
+
+Each run's `manifest.json` then records the checkout's commit, and whether it
+had uncommitted changes, next to the version number, since a version number
+alone does not identify a development checkout.
+
 ## Two files describe a run
 
 | | holds |

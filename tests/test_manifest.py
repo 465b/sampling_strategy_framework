@@ -97,3 +97,43 @@ def test_corrupt_manifest_is_reported(setup):
     manifest_path(site, profile).write_text("{not json")
     with pytest.raises(ConfigError, match="not valid JSON"):
         read_manifest(site, profile)
+
+
+def test_a_local_oceantracker_install_records_its_commit(setup, monkeypatch, tmp_path):
+    """Until 0.5.3.12 is released runs use a local checkout, whose version
+    string does not say which commit it was."""
+    import json
+    import subprocess
+    import importlib.metadata as md
+
+    repo = tmp_path / "oceantracker"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                          capture_output=True, text=True, check=True).stdout.strip()
+
+    class _Dist:
+        def read_text(self, name):
+            assert name == "direct_url.json"
+            return json.dumps({"url": repo.as_uri(), "dir_info": {"editable": True}})
+
+    monkeypatch.setattr(md, "distribution", lambda name: _Dist())
+    site, profile, points, *_ = setup
+    write_manifest(site, profile, points)
+    src = read_manifest(site, profile)["versions"]["oceantracker_source"]
+    assert src == {"path": str(repo), "editable": True, "commit": head, "dirty": False}
+
+
+def test_an_index_install_records_no_source(setup, monkeypatch):
+    import importlib.metadata as md
+
+    class _Dist:
+        def read_text(self, name):
+            return None                     # wheels from PyPI have no direct_url.json
+
+    monkeypatch.setattr(md, "distribution", lambda name: _Dist())
+    site, profile, points, *_ = setup
+    write_manifest(site, profile, points)
+    assert read_manifest(site, profile)["versions"]["oceantracker_source"] is None

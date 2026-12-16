@@ -34,9 +34,11 @@ def manifest_path(site: SiteConfig, profile: MachineProfile) -> Path:
     return root_output_dir(site, profile) / MANIFEST_NAME
 
 
-def _git_state() -> dict:
-    """Commit and dirtiness of this working tree, if it is a git checkout."""
-    repo = Path(__file__).resolve().parents[1]
+def _git_state(repo: Path | None = None) -> dict:
+    """Commit and dirtiness of a working tree (default: this package's own), if
+    it is a git checkout."""
+    if repo is None:
+        repo = Path(__file__).resolve().parents[1]
     try:
         commit = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
                                 capture_output=True, text=True, timeout=10)
@@ -56,6 +58,35 @@ def _oceantracker_version() -> str | None:
         return version("oceantracker")
     except Exception:
         return None
+
+
+def _oceantracker_source() -> dict | None:
+    """Where oceantracker was installed from, if it was a local directory.
+
+    A PyPI release is identified by its version. A local (usually editable)
+    install of a development checkout is not: the version string is whatever
+    that checkout's pyproject says, so record the checkout's path, commit and
+    dirtiness too. None for an install from an index.
+    """
+    try:
+        from importlib.metadata import distribution
+        raw = distribution("oceantracker").read_text("direct_url.json")
+    except Exception:
+        return None
+    if not raw:
+        return None
+    try:
+        info = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    url = info.get("url", "")
+    if not url.startswith("file://"):
+        return None
+    from urllib.parse import unquote, urlparse
+    path = Path(unquote(urlparse(url).path))
+    return {"path": str(path),
+            "editable": bool((info.get("dir_info") or {}).get("editable", False)),
+            **_git_state(path)}
 
 
 def file_sha256(path: Path) -> str:
@@ -87,6 +118,7 @@ def write_manifest(site: SiteConfig, profile: MachineProfile,
         "versions": {
             "edna_sampling": __version__,
             "oceantracker": _oceantracker_version(),
+            "oceantracker_source": _oceantracker_source(),
         },
         "git": _git_state(),
     }

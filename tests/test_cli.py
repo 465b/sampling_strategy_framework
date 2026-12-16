@@ -103,7 +103,7 @@ def test_params_emits_valid_json_for_the_right_chunk(capsys, sandbox_profile,
     assert main(["params", cape_sandbox, "--profile", sandbox_profile,
                  "--chunk", "7"]) == 0
     params = json.loads(capsys.readouterr().out)
-    assert params["output_file_base"].endswith("cape_rodney_chunk_007")
+    assert params["run_output_dir"].endswith("cape_rodney_chunk_007")
     # chunk 7 at 1 group per chunk is the 7th point, i.e. global index 6
     assert params["release_groups"][0]["name"] == "node_0006"
 
