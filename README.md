@@ -136,6 +136,13 @@ file per configured statistic, so a job that died partway is reported as
 
 **Sizing.** Start with "coarse" prototype. Low number of sources (<100), coarse statistic grids (<100x100 cells) and use a high "copies_per_particle" values (>100)
 
+**Decay.** By default (`model.decay_mode: copies`) each particle carries
+`copies_per_particle` DNA copies that decay one by one (OceanTracker's
+`BinomialDecay`), and the statistics sum the copies. A coarse run therefore
+still resolves single copies, but its particles live much longer than the
+copies' half-life. `decay_mode: particles` decays whole particles (`CullRate`)
+as the legacy runs did. At one copy per particle the two are identical.
+
 ## From model output to figures
 
 A finished run is one directory per chunk, most of which the depth-averaged

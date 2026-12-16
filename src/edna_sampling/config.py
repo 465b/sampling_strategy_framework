@@ -249,6 +249,9 @@ class Model:
     duration_hours: float
     edna_half_life_hours: float
     critical_friction_velocity: float
+    # How eDNA decays (see `DECAY_MODES`). Always part of the fingerprint: the
+    # two modes compute different things from the same inputs.
+    decay_mode: str = "copies"
     # when the releases begin; unset means the start of the hindcast files
     start: str | None = None
     output_time_interval: float = 3600.0
@@ -281,6 +284,14 @@ class Model:
     RK_order: int | None = None
 
     RK_ORDERS: ClassVar[tuple[int, ...]] = (1, 2, 4)
+    #: "copies": each particle carries `copies_per_particle` DNA copies, each
+    #:     copy decays independently (OceanTracker's `BinomialDecay`), and the
+    #:     particle dies with its last copy. The statistics sum the copies.
+    #: "particles": a particle is one indivisible packet of copies that decays
+    #:     as a whole (`CullRate`). The statistics count particles. This is what
+    #:     the legacy paper runs did. At copies_per_particle = 1 the two are the
+    #:     same process.
+    DECAY_MODES: ClassVar[tuple[str, ...]] = ("copies", "particles")
     #: optional OceanTracker overrides that are left out of the fingerprint while
     #: unset, so adding one does not change the identity of existing experiments
     UNSET_NOT_FINGERPRINTED: ClassVar[tuple[str, ...]] = (
@@ -289,7 +300,7 @@ class Model:
     @classmethod
     def from_dict(cls, d: dict) -> "Model":
         where = "model"
-        allowed = ["time_step", "duration_hours", "edna_half_life_hours", "start",
+        allowed = ["time_step", "duration_hours", "edna_half_life_hours", "decay_mode", "start",
                    "critical_friction_velocity", "output_time_interval", "processors",
                    "particle_buffer_per_release_group", "time_buffer_size",
                    "screen_output_time_interval", "write_tracks",
@@ -300,11 +311,16 @@ class Model:
         if rk is not None and (isinstance(rk, bool) or rk not in cls.RK_ORDERS):
             raise ConfigError(f"{where}.RK_order: must be one of "
                               f"{', '.join(map(str, cls.RK_ORDERS))}, got {rk!r}")
+        decay_mode = str(d.get("decay_mode", "copies"))
+        if decay_mode not in cls.DECAY_MODES:
+            raise ConfigError(f"{where}.decay_mode: must be one of "
+                              f"{', '.join(cls.DECAY_MODES)}, got {decay_mode!r}")
         return cls(
             time_step=_positive(_require(d, "time_step", where), f"{where}.time_step"),
             duration_hours=_positive(_require(d, "duration_hours", where), f"{where}.duration_hours"),
             edna_half_life_hours=_positive(_require(d, "edna_half_life_hours", where),
                                            f"{where}.edna_half_life_hours"),
+            decay_mode=decay_mode,
             start=(None if d.get("start") is None
                    else _isotime(d["start"], f"{where}.start")),
             critical_friction_velocity=float(_require(d, "critical_friction_velocity", where)),
@@ -498,10 +514,9 @@ class Detection:
 
         concentration [copies/m^3] * filtered_volume [m^3] >= threshold_copies
 
-    `filtered_volume` is not a free parameter - it is
-    `individuals_per_source * copies_per_particle * sample_volume_m3`, where
-    `copies_per_particle` comes from the site's `source:` block rather than being
-    restated here. See `SiteConfig.filtered_volume`.
+    `filtered_volume` is `individuals_per_source * sample_volume_m3`: the
+    modelled concentration is for one individual, and scales linearly with the
+    number of individuals at a source. See `SiteConfig.filtered_volume`.
     """
 
     threshold_copies: float = 10.0
@@ -650,27 +665,48 @@ class SiteConfig:
     def particles_alive_at_end(self) -> float:
         """Expected particles alive per release group when the run finishes.
 
-        eDNA decay is a Poisson process, so a release group's particle count obeys
+        With `decay_mode: particles` each particle dies at rate
+        `alpha = ln(2) / half_life`, so a release group's particle count obeys
 
             dN/dt = R - alpha*N     ->     N(t) = (R/alpha) * (1 - exp(-alpha*t))
 
-        where `R` is the release rate in particles per second and
-        `alpha = ln(2) / half_life`. N rises monotonically toward the equilibrium
-        `R/alpha`, so the largest value over a run is the one at its end.
+        where `R` is the release rate in particles per second. N rises
+        monotonically toward the equilibrium `R/alpha`, so the largest value over
+        a run is the one at its end. Checked against a real run: this predicts
+        86,096 for the 47 h v33 cape_rodney configuration, which logged 86,114
+        alive at its peak.
 
-        Checked against a real run: this predicts 86,096 for the 47 h v33
-        cape_rodney configuration, which logged 86,114 alive at its peak.
+        With `decay_mode: copies` a particle carrying C copies lives until its
+        last copy decays, so a particle released k steps ago is alive with
+        probability 1 - (1 - p^k)^C, where p = exp(-alpha*dt) is the survival
+        probability of one copy per step and k >= 1 because decay is applied on
+        the release step too. Summed over the pulses released so far. At C = 1
+        this is the discrete form of the expression above, smaller by about
+        R*dt/2; at large C particles outlive the copies' half-life by far (at
+        C = 1000 the median particle lives ~7.3 e-folding times), so far more
+        particles are alive than in `particles` mode.
         """
         import math
 
         per_release = self.source.particles_per_release(self.model.time_step)
-        rate = per_release / self.model.time_step                  # particles / s
+        dt = self.model.time_step
         duration = self.model.duration_hours * 3600.0
         half_life = self.model.edna_half_life_hours * 3600.0
         if half_life <= 0:
             raise ConfigError("model.edna_half_life_hours must be positive")
         alpha = math.log(2.0) / half_life
-        return (rate / alpha) * (1.0 - math.exp(-alpha * duration))
+
+        if self.model.decay_mode == "particles":
+            rate = per_release / dt                                # particles / s
+            return (rate / alpha) * (1.0 - math.exp(-alpha * duration))
+
+        import numpy as np
+        copies = self.source.copies_per_particle
+        k = np.arange(1, int(round(duration / dt)) + 1, dtype=float)
+        copy_survival = np.exp(-alpha * dt * k)
+        # 1 - (1 - q)^C, computed without cancellation for small q and large C
+        alive = -np.expm1(copies * np.log1p(-copy_survival))
+        return float(per_release * alive.sum())
 
     @property
     def particle_buffer_size(self) -> int:
@@ -700,12 +736,14 @@ class SiteConfig:
     def filtered_volume(self) -> float:
         """Volume of eDNA-bearing water one sample effectively filters, in m^3.
 
-        `individuals_per_source * copies_per_particle * sample_volume_m3`. Note
-        `copies_per_particle` comes from the `source:` block, so the model's
-        discretisation and the analysis cannot disagree about it.
+        `individuals_per_source * sample_volume_m3`. It no longer includes
+        `copies_per_particle`: the condensed concentration is in copies per m^3
+        in both decay modes (summed copies in `copies` mode, particle counts
+        times `copies_per_particle` in `particles` mode), so the model's
+        discretisation is accounted for once, in `condense`.
         """
         d = self.analysis.detection
-        return d.individuals_per_source * self.source.copies_per_particle * d.sample_volume_m3
+        return d.individuals_per_source * d.sample_volume_m3
 
     def statistic(self) -> StatsSpec:
         """The statistic the analysis should read.
@@ -775,6 +813,12 @@ class SiteConfig:
         )
         # fail early rather than inside a scheduled job
         cfg.source.particles_per_release(cfg.model.time_step)
+        cpp = cfg.source.copies_per_particle
+        if cfg.model.decay_mode == "copies" and cpp != int(cpp):
+            raise ConfigError(
+                f"source.copies_per_particle: must be a whole number with "
+                f"model.decay_mode 'copies', where each particle carries an integer "
+                f"count of copies; got {cpp:g}")
         return cfg
 
     def validate_inputs(self, profile: "MachineProfile | None" = None) -> None:

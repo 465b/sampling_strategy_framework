@@ -116,3 +116,32 @@ def test_rk_order_goes_to_the_solver(site_dict, profile_dict, tmp_path):
     params = _build(site_dict, profile_dict, tmp_path)
     assert params["solver"] == {"RK_order": 4}
     assert "RK_order" not in params
+
+
+# --- decay ---------------------------------------------------------------------
+
+def test_copies_mode_uses_binomial_decay_and_sums_the_copies(site_dict, profile_dict, tmp_path):
+    import math
+    params = _build(site_dict, profile_dict, tmp_path)
+    (decay,) = params["trajectory_modifiers"]
+    assert decay["class_name"] == "BinomialDecay"
+    assert decay["initial_count"] == 1000 and isinstance(decay["initial_count"], int)
+    assert decay["count_property_name"] == "dna_copies"
+    assert decay["decay_rate"] == pytest.approx(math.log(2) / (6 * 3600))
+    assert "particle_properties" not in params      # BinomialDecay adds its own
+    for stat in params["particle_statistics"]:
+        assert stat["particle_property_list"] == ["dna_copies"]
+
+
+def test_copies_mode_keeps_other_summed_properties(site_dict, profile_dict, tmp_path):
+    site_dict["stats"][0]["extra"] = {"particle_property_list": ["water_depth"]}
+    params = _build(site_dict, profile_dict, tmp_path)
+    assert params["particle_statistics"][0]["particle_property_list"] == ["water_depth", "dna_copies"]
+
+
+def test_particles_mode_uses_cull_rate_and_counts(site_dict, profile_dict, tmp_path):
+    site_dict["model"]["decay_mode"] = "particles"
+    params = _build(site_dict, profile_dict, tmp_path)
+    (decay,) = params["trajectory_modifiers"]
+    assert decay["class_name"] == "CullRate"
+    assert "particle_property_list" not in params["particle_statistics"][0]

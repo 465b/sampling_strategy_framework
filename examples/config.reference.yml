@@ -75,10 +75,15 @@ source:
   # time_step, so HALVING this doubles the particle count and the run cost.
   # It must leave at least one particle per release or the config is rejected.
   #
-  # It also sets the floor on detectability. Detection compares an integer
-  # particle count against threshold_copies, so if one particle is worth more
-  # than the threshold, "detected" degenerates into "at least one particle
-  # arrived" and the detectability map steps at whole particles.
+  # With model.decay_mode: copies (the default) it must be a whole number: each
+  # particle carries this many copies and loses them one by one, so a cell's
+  # concentration resolves single copies however coarse the particles are. Fewer
+  # particles die, though, so a coarse run keeps more of them alive (see
+  # decay_mode below).
+  #
+  # With decay_mode: particles a particle is an indivisible packet, so if one
+  # is worth more than threshold_copies, "detected" degenerates into "at least
+  # one particle arrived" and the detectability map steps at whole particles.
   copies_per_particle: 1000
 
   # Release on the sea bed rather than at the surface.
@@ -100,12 +105,24 @@ model:
   # How long the run covers, in hours.
   duration_hours: 48
 
-  # eDNA decay half-life in hours. Decay is Poisson:
+  # eDNA decay half-life in hours. The copies decay exponentially:
   #     dN/dt = R - alpha*N,  alpha = ln(2)/half_life
   #     N(t)  = (R/alpha) * (1 - exp(-alpha*t))
-  # so the population saturates at R/alpha. That equilibrium, plus a 1.2 margin,
-  # is what the particle buffer is derived from.
+  # so the number of copies saturates at R/alpha.
   edna_half_life_hours: 6
+
+  # How that decay is applied to particles:
+  #   copies     each particle carries copies_per_particle copies, every copy
+  #              decays independently (OceanTracker's BinomialDecay), and the
+  #              particle dies with its last copy. Statistics sum the copies.
+  #   particles  a particle decays as a whole (CullRate); statistics count
+  #              particles. What the legacy paper runs did.
+  # The two are the same process at copies_per_particle = 1. Above that,
+  # `copies` keeps far more particles alive: at 1000 copies a particle typically
+  # outlives a 48 h run, so every particle released stays in the buffer (~5x
+  # the `particles` count at a 6 h half-life). The particle buffer is derived
+  # from the expected number alive in either mode, plus a 1.2 margin.
+  decay_mode: copies                    # default: copies
 
   # Bed friction velocity below which settled particles are NOT resuspended, in
   # m/s. 0 means always resuspend. Required rather than defaulted because it
@@ -300,9 +317,9 @@ analysis:
 
   # When a sample counts as a detection:
   #     concentration [copies/m3] * filtered_volume [m3] > threshold_copies
-  # where filtered_volume = individuals_per_source * copies_per_particle *
-  # sample_volume_m3, taking copies_per_particle from `source:` above so the
-  # model's discretisation and the analysis cannot disagree about it.
+  # where filtered_volume = individuals_per_source * sample_volume_m3. The
+  # condensed concentration is already in copies/m3 in both decay modes, so
+  # copies_per_particle does not appear here.
   detection:
     # Copies needed in the sample elute to call a detection.
     threshold_copies: 10.0              # default: 10.0

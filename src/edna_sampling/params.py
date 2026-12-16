@@ -20,7 +20,17 @@ from typing import Any, Sequence
 
 from edna_sampling.config import ConfigError, MachineProfile, SiteConfig, StatsSpec
 
-__all__ = ["build_params", "chunk_slice", "chunk_run_name", "root_output_dir", "n_chunks"]
+__all__ = ["build_params", "chunk_slice", "chunk_run_name", "root_output_dir", "n_chunks",
+           "DNA_COPIES", "stats_variable"]
+
+#: particle property holding each particle's DNA copies in `decay_mode: copies`
+DNA_COPIES = "dna_copies"
+
+
+def stats_variable(site: SiteConfig) -> str:
+    """The statistics variable holding what is counted in each cell: summed DNA
+    copies in `copies` mode, particles in `particles` mode."""
+    return f"sum_{DNA_COPIES}" if site.model.decay_mode == "copies" else "count"
 
 _STATS_CLASS = {
     "gridded_2d": "oceantracker.particle_statistics.gridded_statistics2D.GriddedStats2D_timeBased",
@@ -57,11 +67,14 @@ def root_output_dir(site: SiteConfig, profile: MachineProfile) -> Path:
     return Path(profile.output_root) / site.run_name
 
 
-def _stats_params(spec: StatsSpec, update_interval: float) -> dict[str, Any]:
+def _stats_params(spec: StatsSpec, update_interval: float,
+                  sum_properties: Sequence[str] = ()) -> dict[str, Any]:
     """One entry of OceanTracker's `particle_statistics` list.
 
     Optional settings are only emitted when set, so the generated dict does not
     pin down parameters the config did not express an opinion about.
+    `sum_properties` are particle properties to sum per cell (written as
+    `sum_<name>`), merged with any `particle_property_list` in `extra`.
     """
     p: dict[str, Any] = {
         "name": spec.name,
@@ -102,6 +115,10 @@ def _stats_params(spec: StatsSpec, update_interval: float) -> dict[str, Any]:
             p["z_min"], p["z_max"] = spec.z_range
 
     p.update(spec.extra)
+    if sum_properties:
+        extra_props = list(spec.extra.get("particle_property_list") or [])
+        p["particle_property_list"] = extra_props + [
+            n for n in sum_properties if n not in extra_props]
     return p
 
 
@@ -133,6 +150,27 @@ def _release_groups(site: SiteConfig, points: Sequence[Sequence[float]],
             group["start"] = site.model.start
         groups.append(group)
     return groups
+
+
+def _decay_params(site: SiteConfig) -> dict[str, Any]:
+    """The eDNA decay, exponential at the configured half-life either way.
+
+    `copies`: OceanTracker's `BinomialDecay`. Each particle carries
+    `copies_per_particle` copies as the particle property `dna_copies`; every
+    copy survives a step with probability exp(-rate*dt), and the particle dies
+    with its last copy. `particles`: `CullRate`, the whole particle dies at that
+    rate.
+    """
+    rate = math.log(2) / (site.model.edna_half_life_hours * 3600.0)
+    if site.model.decay_mode == "copies":
+        return {
+            "name": "eDNA decay",
+            "class_name": "BinomialDecay",
+            "initial_count": int(site.source.copies_per_particle),
+            "count_property_name": DNA_COPIES,
+            "decay_rate": rate,
+        }
+    return {"name": "eDNA decay", "class_name": "CullRate", "decay_rate": rate}
 
 
 def build_params(
@@ -194,17 +232,15 @@ def build_params(
         "screen_output_time_interval": model.screen_output_time_interval,
         "time_buffer_size": model.time_buffer_size,
         "reader": reader,
-        "trajectory_modifiers": [{
-            "name": "eDNA decay",
-            "class_name": "CullRate",
-            # exponential decay with the configured half-life
-            "decay_rate": math.log(2) / (model.edna_half_life_hours * 3600.0),
-        }],
+        "trajectory_modifiers": [_decay_params(site)],
         "resuspension": {
             "critical_friction_velocity": model.critical_friction_velocity,
         },
         "release_groups": _release_groups(site, chunk_points, sl.start),
-        "particle_statistics": [_stats_params(s, model.output_time_interval) for s in site.stats],
+        "particle_statistics": [
+            _stats_params(s, model.output_time_interval,
+                          (DNA_COPIES,) if model.decay_mode == "copies" else ())
+            for s in site.stats],
     }
 
     # optional overrides: passed on only when set, so unset means OceanTracker's

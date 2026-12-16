@@ -37,9 +37,13 @@ import numpy as np
 
 from edna_sampling.config import ConfigError, MachineProfile, SiteConfig
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 """Bumped whenever the layout changes incompatibly. `open_condensed` refuses a
-version it does not know, rather than failing obscurely three functions later."""
+version it does not know, rather than failing obscurely three functions later.
+
+v2: `conc_vert_avg` is in copies per m^3 in both decay modes. v1 held particles
+per m^3 under a "copies m-3" label, and the analysis multiplied by
+`copies_per_particle` afterwards."""
 
 _ZLIB = {"zlib": True, "complevel": 4}
 
@@ -122,7 +126,7 @@ def effective_volume(x_stats, y_stats, cell_area, x_grid, y_grid, triangles,
 
 @dataclass
 class _Chunk:
-    counts: np.ndarray          # (time, y, x) already reduced over the tow window
+    counts: np.ndarray          # (time, y, x) copies, already reduced over the tow window
     times: np.ndarray
     group_name: str
 
@@ -150,11 +154,23 @@ def _tow_depth(spec) -> float:
     return dz * (int(spec.layers) - 1)
 
 
-def _read_chunk(path: Path, spec) -> _Chunk:
+def _read_chunk(path: Path, spec, variable: str = "count",
+                copies_per_particle: float = 1.0) -> _Chunk:
+    """One chunk's statistic for `spec`, as DNA copies per cell.
+
+    `variable` is `sum_dna_copies` (already copies) or `count` (particles,
+    scaled by `copies_per_particle`); see `params.stats_variable`.
+    """
     import xarray as xr
 
     with xr.open_dataset(path) as ds:
-        counts = ds["count"].values
+        if variable not in ds:
+            raise ConfigError(
+                f"{path}: no {variable!r} variable. Was this chunk run with another "
+                f"model.decay_mode? Found: {', '.join(map(str, ds.data_vars))}")
+        counts = ds[variable].values
+        if variable == "count":
+            counts = counts * float(copies_per_particle)
         times = ds["time"].values
         names = ds["release_group_names"].values if "release_group_names" in ds else None
     if counts.shape[1] != 1:
@@ -188,8 +204,10 @@ def condense(site: SiteConfig, profile: MachineProfile, *, out: Path | None = No
     import xarray as xr
 
     from edna_sampling.backends import COMPLETE, chunk_dir, run_status
+    from edna_sampling.params import stats_variable
 
     spec = site.statistic()
+    variable = stats_variable(site)
     status = run_status(site, profile)
     done = sorted(status[COMPLETE])
     if not done:
@@ -244,7 +262,7 @@ def condense(site: SiteConfig, profile: MachineProfile, *, out: Path | None = No
         matches = sorted(d.glob(f"stats_*{spec.name}.nc"))
         if not matches:
             raise ConfigError(f"chunk {n}: no statistics file for {spec.name!r}")
-        chunk = _read_chunk(matches[0], spec)
+        chunk = _read_chunk(matches[0], spec, variable, site.source.copies_per_particle)
         if conc is None:
             times = chunk.times
             conc = np.zeros((len(chunk.times), len(done)) + chunk.counts.shape[1:],
@@ -289,6 +307,8 @@ def condense(site: SiteConfig, profile: MachineProfile, *, out: Path | None = No
             "tow_depth_m": tow,
             "partial_cell_policy": policy,
             "volume_subsample": subsample,
+            "decay_mode": site.model.decay_mode,
+            "statistics_variable": variable,
             "copies_per_particle": site.source.copies_per_particle,
             "n_chunks_condensed": len(done),
             "n_chunks_total": site.n_chunks,

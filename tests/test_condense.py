@@ -9,7 +9,7 @@ import math
 import numpy as np
 import pytest
 
-from edna_sampling.condense import FORMAT_VERSION, _tow_depth, effective_volume
+from edna_sampling.condense import FORMAT_VERSION, _read_chunk, _tow_depth, effective_volume
 from edna_sampling.config import ConfigError, StatsSpec
 
 
@@ -168,3 +168,40 @@ def test_a_foreign_netcdf_is_rejected(tmp_path):
     xr.Dataset({"a": ("x", [1.0])}).to_netcdf(p)
     with pytest.raises(ConfigError, match="not an edna condensed product"):
         open_condensed(p)
+
+
+# --- reading a chunk: copies either way --------------------------------------
+
+def _stats_file(path, count, copies=None):
+    import xarray as xr
+    dims = ("time_dim", "release_group_dim", "row_y_dim", "col_x_dim")
+    data = {"count": (dims, count), "time": (("time_dim",), np.arange(count.shape[0]))}
+    if copies is not None:
+        data["sum_dna_copies"] = (dims, copies)
+    xr.Dataset(data).to_netcdf(path)
+    return path
+
+
+def _spec_2d():
+    return StatsSpec.from_dict({"name": "s", "kind": "gridded_2d", "grid_center": [0, 0],
+                                "rows": 2, "cols": 2, "span": [1, 1]}, 0)
+
+
+def test_copies_mode_reads_the_summed_copies(tmp_path):
+    count = np.ones((2, 1, 2, 2))
+    copies = np.full((2, 1, 2, 2), 937.0)       # particles have lost copies
+    p = _stats_file(tmp_path / "s.nc", count, copies)
+    chunk = _read_chunk(p, _spec_2d(), "sum_dna_copies", copies_per_particle=1000)
+    assert np.all(chunk.counts == 937.0)
+
+
+def test_particles_mode_scales_counts_to_copies(tmp_path):
+    p = _stats_file(tmp_path / "s.nc", np.full((2, 1, 2, 2), 3.0))
+    chunk = _read_chunk(p, _spec_2d(), "count", copies_per_particle=1000)
+    assert np.all(chunk.counts == 3000.0)
+
+
+def test_a_chunk_from_the_other_decay_mode_is_named(tmp_path):
+    p = _stats_file(tmp_path / "s.nc", np.ones((2, 1, 2, 2)))
+    with pytest.raises(ConfigError, match="decay_mode"):
+        _read_chunk(p, _spec_2d(), "sum_dna_copies")

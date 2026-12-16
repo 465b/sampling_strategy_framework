@@ -91,8 +91,10 @@ def _cmd_info(args) -> int:
           f"({site.source.copies_per_particle:g} copies each)")
     when = (f"from {site.model.start}" if site.model.start
             else "from wherever the hindcast begins")
+    decay = ("each copy decays (BinomialDecay)" if site.model.decay_mode == "copies"
+             else "whole particles decay (CullRate)")
     print(f"duration     {site.model.duration_hours:g} h {when}, "
-          f"eDNA half-life {site.model.edna_half_life_hours:g} h")
+          f"eDNA half-life {site.model.edna_half_life_hours:g} h, {decay}")
     derived = site.model.particle_buffer_per_release_group is None
     print(f"particles    ~{site.particles_alive_at_end:,.0f} alive per source at the end of the run; "
           f"buffer {site.particle_buffer_size:,}"
@@ -119,7 +121,6 @@ def _cmd_info(args) -> int:
     print(f"detection    >= {a.detection.threshold_copies:g} copies in "
           f"{site.filtered_volume:g} m3 filtered "
           f"({a.detection.individuals_per_source:g} individuals x "
-          f"{site.source.copies_per_particle:g} copies x "
           f"{a.detection.sample_volume_m3:g} m3)")
     print(f"stations     {a.optimizer.n_stations} via {a.optimizer.kind} "
           f"(seed {a.optimizer.random_seed})")

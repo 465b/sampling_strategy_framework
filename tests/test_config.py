@@ -293,13 +293,14 @@ def test_analysis_defaults_are_the_published_values(site_dict, tmp_path):
     assert cfg.analysis.sweeps.coverage_levels == (0.125, 0.25, 0.5, 0.75)
 
 
-def test_filtered_volume_takes_copies_per_particle_from_the_source_block(site_dict, tmp_path):
-    """The model's discretisation and the analysis must not be able to disagree
-    about copies_per_particle, so it is not restated under analysis:."""
-    site_dict["source"]["copies_per_particle"] = 500.0
+@pytest.mark.parametrize("mode", ["copies", "particles"])
+def test_filtered_volume_leaves_copies_per_particle_to_condense(site_dict, tmp_path, mode):
+    """The condensed concentration is already in copies per m^3 in both modes,
+    so multiplying by copies_per_particle again here would double count it."""
+    site_dict["source"]["copies_per_particle"] = 500
+    site_dict["model"]["decay_mode"] = mode
     site_dict["analysis"] = {"detection": {"individuals_per_source": 2, "sample_volume_m3": 3.0}}
-    cfg = _load(site_dict, tmp_path)
-    assert cfg.filtered_volume == 2 * 500.0 * 3.0
+    assert _load(site_dict, tmp_path).filtered_volume == 2 * 3.0
 
 
 def test_analysis_is_excluded_from_the_fingerprint(site_dict, tmp_path):
@@ -359,7 +360,8 @@ def test_particles_alive_reproduces_a_real_run(site_dict, tmp_path):
     120 s steps, 6 h half-life, 47 h run - logged 86,114 particles alive at its
     peak. N(t) = (R/alpha)(1 - exp(-alpha t)) should land on that."""
     site_dict["source"].update(shedding_rate_per_hour=1.0e7, copies_per_particle=1000)
-    site_dict["model"].update(time_step=120, duration_hours=47, edna_half_life_hours=6)
+    site_dict["model"].update(time_step=120, duration_hours=47, edna_half_life_hours=6,
+                              decay_mode="particles")
     cfg = _load(site_dict, tmp_path)
     assert cfg.particles_alive_at_end == pytest.approx(86_114, rel=0.01)
 
@@ -368,7 +370,8 @@ def test_a_long_run_approaches_the_equilibrium(site_dict, tmp_path):
     """N -> R/alpha as t -> inf, which is the paper's equilibrium result."""
     import math
     site_dict["source"].update(shedding_rate_per_hour=1.0e7, copies_per_particle=1000)
-    site_dict["model"].update(time_step=120, duration_hours=1000, edna_half_life_hours=6)
+    site_dict["model"].update(time_step=120, duration_hours=1000, edna_half_life_hours=6,
+                              decay_mode="particles")
     cfg = _load(site_dict, tmp_path)
     rate = cfg.source.particles_per_release(120) / 120
     equilibrium = rate / (math.log(2) / (6 * 3600))
@@ -523,3 +526,52 @@ def test_the_reference_config_parses(tmp_path):
     ref = Path(__file__).parents[1] / "examples" / "config.reference.yml"
     cfg = SiteConfig.load(ref)
     assert cfg.model.use_A_Z_profile is True and cfg.model.RK_order == 2
+
+
+# --- decay mode ----------------------------------------------------------------
+
+def test_decay_mode_defaults_to_copies_and_is_validated(site_dict, tmp_path):
+    assert _load(site_dict, tmp_path).model.decay_mode == "copies"
+    site_dict["model"]["decay_mode"] = "dna_decay"
+    with pytest.raises(ConfigError, match="decay_mode"):
+        _load(site_dict, tmp_path)
+
+
+def test_decay_mode_is_part_of_the_fingerprint(site_dict, tmp_path):
+    copies = _load(site_dict, tmp_path).fingerprint()
+    site_dict["model"]["decay_mode"] = "particles"
+    assert _load(site_dict, tmp_path).fingerprint() != copies
+
+
+def test_copies_mode_needs_whole_copies_per_particle(site_dict, tmp_path):
+    """BinomialDecay carries an integer count; 2.5 copies would be truncated."""
+    site_dict["source"]["copies_per_particle"] = 2.5
+    with pytest.raises(ConfigError, match="whole number"):
+        _load(site_dict, tmp_path)
+    site_dict["model"]["decay_mode"] = "particles"
+    assert _load(site_dict, tmp_path).source.copies_per_particle == 2.5
+
+
+def test_copies_mode_at_one_copy_matches_particles_mode(site_dict, tmp_path):
+    """At one copy per particle the two modes are the same process. The copies
+    estimate is the discrete sum, which sits about R*dt/2 below the continuous
+    one; at R = 2.8 particles/s and dt = 120 s that is ~167 particles."""
+    site_dict["source"].update(shedding_rate_per_hour=1.0e4, copies_per_particle=1)
+    site_dict["model"].update(time_step=120, duration_hours=47, edna_half_life_hours=6)
+    copies = _load(site_dict, tmp_path).particles_alive_at_end
+    site_dict["model"]["decay_mode"] = "particles"
+    particles = _load(site_dict, tmp_path).particles_alive_at_end
+    rate = 333 / 120
+    assert copies == pytest.approx(particles - rate * 120 / 2, rel=2e-3)
+
+
+def test_copies_mode_buffer_reproduces_a_real_run(site_dict, tmp_path):
+    """A 26 h Cape Rodney smoke run on OceanTracker 0.5.3.12 at 1000 copies per
+    particle (333 particles per 120 s pulse) logged 260,073 particles alive per
+    source at its end: every particle ever released, since one with 1000 copies
+    outlives a 26 h run. CullRate would have kept ~82,000."""
+    site_dict["source"].update(shedding_rate_per_hour=1.0e7, copies_per_particle=1000)
+    site_dict["model"].update(time_step=120, duration_hours=26, edna_half_life_hours=6)
+    cfg = _load(site_dict, tmp_path)
+    assert cfg.particles_alive_at_end == pytest.approx(260_073, rel=0.01)
+    assert cfg.particle_buffer_size >= 260_073
