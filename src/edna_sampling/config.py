@@ -93,6 +93,14 @@ def _opt_non_negative(value: Any, where: str) -> float | None:
     return v
 
 
+def _opt_bool(value: Any, where: str) -> bool | None:
+    """`None` stays `None`; anything else must be a real YAML boolean, so that a
+    quoted "false" is not silently read as true."""
+    if value is None or isinstance(value, bool):
+        return value
+    raise ConfigError(f"{where}: must be true or false, got {value!r}")
+
+
 # --------------------------------------------------------------------------
 # site config sections
 # --------------------------------------------------------------------------
@@ -255,10 +263,28 @@ class Model:
     # its own (e.g. SHYFEM), both by the model and by the release-point
     # flooded-fraction mask, so the two agree on what "dry" means.
     minimum_total_water_depth: float | None = None
+    # Dispersion (OceanTracker's random walk). Each is passed on only when set,
+    # so unset means OceanTracker's own default, never zero.
+    #   A_H: horizontal eddy diffusivity, m^2/s (OceanTracker: 0.1).
+    #   A_V: constant vertical eddy diffusivity, m^2/s (OceanTracker: 0.01). Used
+    #        for vertical dispersion unless use_A_Z_profile is on, and *always*
+    #        for the resuspension jump height.
+    #   use_A_Z_profile: use the hindcast's vertical diffusivity profile (SCHISM
+    #        `diffusivity`) for vertical dispersion (OceanTracker: false). If the
+    #        hindcast has no such variable OceanTracker falls back to A_V.
+    A_H: float | None = None
+    A_V: float | None = None
+    use_A_Z_profile: bool | None = None
+    # Runge-Kutta order of the advection solver, 1, 2 or 4. Unset is
+    # OceanTracker's default, which changed from 4 to 2 in 0.5.3.12, so set it
+    # in any config whose results must not depend on the installed version.
+    RK_order: int | None = None
 
+    RK_ORDERS: ClassVar[tuple[int, ...]] = (1, 2, 4)
     #: optional OceanTracker overrides that are left out of the fingerprint while
     #: unset, so adding one does not change the identity of existing experiments
-    UNSET_NOT_FINGERPRINTED: ClassVar[tuple[str, ...]] = ("minimum_total_water_depth",)
+    UNSET_NOT_FINGERPRINTED: ClassVar[tuple[str, ...]] = (
+        "minimum_total_water_depth", "A_H", "A_V", "use_A_Z_profile", "RK_order")
 
     @classmethod
     def from_dict(cls, d: dict) -> "Model":
@@ -267,8 +293,13 @@ class Model:
                    "critical_friction_velocity", "output_time_interval", "processors",
                    "particle_buffer_per_release_group", "time_buffer_size",
                    "screen_output_time_interval", "write_tracks",
-                   "tracks_writer_skip_properties", "minimum_total_water_depth"]
+                   "tracks_writer_skip_properties", "minimum_total_water_depth",
+                   "A_H", "A_V", "use_A_Z_profile", "RK_order"]
         _check_unknown(d, allowed, where)
+        rk = d.get("RK_order")
+        if rk is not None and (isinstance(rk, bool) or rk not in cls.RK_ORDERS):
+            raise ConfigError(f"{where}.RK_order: must be one of "
+                              f"{', '.join(map(str, cls.RK_ORDERS))}, got {rk!r}")
         return cls(
             time_step=_positive(_require(d, "time_step", where), f"{where}.time_step"),
             duration_hours=_positive(_require(d, "duration_hours", where), f"{where}.duration_hours"),
@@ -289,6 +320,10 @@ class Model:
             tracks_writer_skip_properties=tuple(d.get("tracks_writer_skip_properties", ()) or ()),
             minimum_total_water_depth=_opt_non_negative(
                 d.get("minimum_total_water_depth"), f"{where}.minimum_total_water_depth"),
+            A_H=_opt_non_negative(d.get("A_H"), f"{where}.A_H"),
+            A_V=_opt_non_negative(d.get("A_V"), f"{where}.A_V"),
+            use_A_Z_profile=_opt_bool(d.get("use_A_Z_profile"), f"{where}.use_A_Z_profile"),
+            RK_order=None if rk is None else int(rk),
         )
 
 

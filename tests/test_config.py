@@ -476,3 +476,50 @@ def test_minimum_total_water_depth_only_enters_the_fingerprint_when_set(site_dic
     assert _load(site_dict, tmp_path).fingerprint() == unset
     site_dict["model"]["minimum_total_water_depth"] = 0.1
     assert _load(site_dict, tmp_path).fingerprint() != unset
+
+
+# --- dispersion and solver overrides -----------------------------------------
+
+def test_dispersion_and_solver_default_to_unset(site_dict, tmp_path):
+    """Unset must mean OceanTracker's default. Defaulting A_H/A_V to 0 here would
+    silently switch dispersion off."""
+    m = _load(site_dict, tmp_path).model
+    assert (m.A_H, m.A_V, m.use_A_Z_profile, m.RK_order) == (None, None, None, None)
+
+
+def test_dispersion_and_solver_are_read(site_dict, tmp_path):
+    site_dict["model"].update(A_H=0.1, A_V=0.0, use_A_Z_profile=True, RK_order=4)
+    m = _load(site_dict, tmp_path).model
+    assert (m.A_H, m.A_V, m.use_A_Z_profile, m.RK_order) == (0.1, 0.0, True, 4)
+
+
+@pytest.mark.parametrize("key, value, match", [
+    ("A_H", -0.1, "A_H"),
+    ("A_V", -1, "A_V"),
+    ("use_A_Z_profile", "false", "true or false"),   # a quoted string, not a bool
+    ("RK_order", 3, "RK_order"),
+    ("RK_order", True, "RK_order"),
+])
+def test_dispersion_and_solver_are_validated(site_dict, tmp_path, key, value, match):
+    site_dict["model"][key] = value
+    with pytest.raises(ConfigError, match=match):
+        _load(site_dict, tmp_path)
+
+
+@pytest.mark.parametrize("key, value", [
+    ("A_H", 0.1), ("A_V", 0.01), ("use_A_Z_profile", False), ("RK_order", 2)])
+def test_dispersion_and_solver_enter_the_fingerprint_only_when_set(site_dict, tmp_path,
+                                                                    key, value):
+    """Set to OceanTracker's own default it still counts: the config then pins a
+    value that a later OceanTracker might change."""
+    unset = _load(site_dict, tmp_path).fingerprint()
+    site_dict["model"][key] = value
+    assert _load(site_dict, tmp_path).fingerprint() != unset
+
+
+def test_the_reference_config_parses(tmp_path):
+    """It documents every key, so it must stay loadable."""
+    from pathlib import Path
+    ref = Path(__file__).parents[1] / "examples" / "config.reference.yml"
+    cfg = SiteConfig.load(ref)
+    assert cfg.model.use_A_Z_profile is True and cfg.model.RK_order == 2

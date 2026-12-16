@@ -207,8 +207,17 @@ def build_params(
         "particle_statistics": [_stats_params(s, model.output_time_interval) for s in site.stats],
     }
 
+    # optional overrides: passed on only when set, so unset means OceanTracker's
+    # default rather than whatever placeholder this package might pick
     if model.minimum_total_water_depth is not None:
         params["minimum_total_water_depth"] = model.minimum_total_water_depth
+    if model.use_A_Z_profile is not None:
+        params["use_A_Z_profile"] = model.use_A_Z_profile          # a setting, not a dispersion param
+    dispersion = {k: getattr(model, k) for k in ("A_H", "A_V") if getattr(model, k) is not None}
+    if dispersion:
+        params["dispersion"] = dispersion
+    if model.RK_order is not None:
+        params["solver"] = {"RK_order": model.RK_order}
 
     if model.tracks_writer_skip_properties:
         params["tracks_writer"] = {

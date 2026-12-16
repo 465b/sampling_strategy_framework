@@ -147,6 +147,25 @@ model:
   # and keeps it out of the fingerprint.
   minimum_total_water_depth: null       # default: null (OceanTracker's 0.25)
 
+  # Dispersion (OceanTracker's random walk). Each is passed to OceanTracker only
+  # when set, so null means OceanTracker's default - never zero - and keeps the
+  # key out of the fingerprint.
+  #   A_H              horizontal eddy diffusivity, m^2/s
+  #   A_V              constant vertical eddy diffusivity, m^2/s. Used for
+  #                    vertical dispersion unless use_A_Z_profile is on, and
+  #                    always for the resuspension jump height.
+  #   use_A_Z_profile  vertical dispersion from the hindcast's diffusivity
+  #                    profile (SCHISM `diffusivity`). OceanTracker quietly falls
+  #                    back to A_V if the hindcast has none.
+  A_H: 0.1                              # default: null (OceanTracker's 0.1)
+  A_V: null                             # default: null (OceanTracker's 0.01)
+  use_A_Z_profile: true                 # default: null (OceanTracker's false)
+
+  # Runge-Kutta order of the advection solver: 1, 2 or 4. OceanTracker's default
+  # changed from 4 to 2 in 0.5.3.12, so set it when results must not depend on
+  # the installed version.
+  RK_order: 2                           # default: null (OceanTracker's, now 2)
+
 # -------------------------------------------------------------- statistics --
 
 # The gridded products the run accumulates. Names must be unique.
