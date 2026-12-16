@@ -23,7 +23,7 @@ import hashlib
 import json
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, ClassVar, Sequence
 
 import yaml
 
@@ -79,6 +79,17 @@ def _positive(value: Any, where: str) -> float:
     v = float(value)
     if v <= 0:
         raise ConfigError(f"{where}: must be > 0, got {v}")
+    return v
+
+
+def _opt_non_negative(value: Any, where: str) -> float | None:
+    """`None` stays `None` (meaning: leave it to OceanTracker); anything else
+    must be a number >= 0."""
+    if value is None:
+        return None
+    v = float(value)
+    if v < 0:
+        raise ConfigError(f"{where}: must be >= 0, got {v}")
     return v
 
 
@@ -239,6 +250,15 @@ class Model:
     screen_output_time_interval: float = 3600.0
     write_tracks: bool = False
     tracks_writer_skip_properties: tuple[str, ...] = ()
+    # total water depth (m) below which a node counts as dry. None leaves it to
+    # OceanTracker (0.25 m). It is used where a hindcast has no wet/dry flag of
+    # its own (e.g. SHYFEM), both by the model and by the release-point
+    # flooded-fraction mask, so the two agree on what "dry" means.
+    minimum_total_water_depth: float | None = None
+
+    #: optional OceanTracker overrides that are left out of the fingerprint while
+    #: unset, so adding one does not change the identity of existing experiments
+    UNSET_NOT_FINGERPRINTED: ClassVar[tuple[str, ...]] = ("minimum_total_water_depth",)
 
     @classmethod
     def from_dict(cls, d: dict) -> "Model":
@@ -247,7 +267,7 @@ class Model:
                    "critical_friction_velocity", "output_time_interval", "processors",
                    "particle_buffer_per_release_group", "time_buffer_size",
                    "screen_output_time_interval", "write_tracks",
-                   "tracks_writer_skip_properties"]
+                   "tracks_writer_skip_properties", "minimum_total_water_depth"]
         _check_unknown(d, allowed, where)
         return cls(
             time_step=_positive(_require(d, "time_step", where), f"{where}.time_step"),
@@ -267,6 +287,8 @@ class Model:
             screen_output_time_interval=float(d.get("screen_output_time_interval", 3600.0)),
             write_tracks=bool(d.get("write_tracks", False)),
             tracks_writer_skip_properties=tuple(d.get("tracks_writer_skip_properties", ()) or ()),
+            minimum_total_water_depth=_opt_non_negative(
+                d.get("minimum_total_water_depth"), f"{where}.minimum_total_water_depth"),
         )
 
 
@@ -738,9 +760,12 @@ class SiteConfig:
         if not self.domain.is_file():
             missing.append(("domain", self.domain))
         if profile is not None:
-            directory = profile.hindcast(self.hindcast).input_dir
-            if not directory.is_dir():
-                missing.append((f"hindcast {self.hindcast!r}", directory))
+            entry = profile.hindcast(self.hindcast)
+            if not entry.input_dir.is_dir():
+                missing.append((f"hindcast {self.hindcast!r}", entry.input_dir))
+            if entry.grd_file_name is not None and not entry.grd_file_name.is_file():
+                missing.append((f"hindcast {self.hindcast!r} grd_file_name",
+                                entry.grd_file_name))
         if missing:
             lines = "\n".join(f"  {label}: {path}" for label, path in missing)
             raise ConfigError(f"{self.run_name}: input(s) not found:\n{lines}")
@@ -760,6 +785,9 @@ class SiteConfig:
         payload = asdict(self)
         payload.pop("source_path", None)
         payload.pop("analysis", None)
+        for key in Model.UNSET_NOT_FINGERPRINTED:
+            if payload["model"].get(key) is None:
+                payload["model"].pop(key, None)
         # the polygon is an absolute path once resolved; only its name is portable
         payload["domain"] = Path(payload["domain"]).name
         blob = json.dumps(payload, sort_keys=True, default=str)
@@ -788,14 +816,27 @@ class HindcastSource:
     is derivable from the hindcast (that is what `edna mesh` does) and is cached
     per machine, so it only needs naming when you already have one you would
     rather use.
+
+    `grd_file_name` is for SHYFEM hindcasts whose files carry no element
+    connectivity (e.g. the EMERGE Adriatic/Venice ones): the SHYFEM `.grd` grid
+    file, passed to OceanTracker's reader, which rebuilds the triangles from it.
+
+    `reader_type` (`schism` or `shyfem`) is read by one thing only: the
+    release-point `min_flooded_fraction` mask, which is the one step that reads
+    wet/dry state from the files directly instead of through OceanTracker. Unset,
+    the format is detected from the variables in the first file. OceanTracker
+    itself always detects the format on its own.
     """
 
     name: str
     input_dir: Path
     file_mask: str = "*.nc"
+    grd_file_name: Path | None = None
     mesh: Path | None = None
+    reader_type: str | None = None
 
-    KEYS = ["input_dir", "file_mask", "mesh"]
+    KEYS = ["input_dir", "file_mask", "grd_file_name", "mesh", "reader_type"]
+    READER_TYPES: ClassVar[tuple[str, ...]] = ("schism", "shyfem")
 
     @classmethod
     def from_entry(cls, name: str, raw: Any, where: str, base: Path | None) -> "HindcastSource":
@@ -804,12 +845,21 @@ class HindcastSource:
             return cls(name=name, input_dir=_machine_path(raw))
         spot = f"{where}.hindcasts.{name}"
         _check_unknown(raw, cls.KEYS, spot)
+        grd = raw.get("grd_file_name")
         mesh = raw.get("mesh")
+        reader_type = raw.get("reader_type")
+        if reader_type is not None and reader_type not in cls.READER_TYPES:
+            raise ConfigError(
+                f"{spot}.reader_type: must be one of {', '.join(cls.READER_TYPES)} "
+                f"or unset (detect from the files), got {reader_type!r}"
+            )
         return cls(
             name=name,
             input_dir=_machine_path(_require(raw, "input_dir", spot)),
             file_mask=str(raw.get("file_mask", "*.nc")),
+            grd_file_name=None if grd is None else _relative_to(_machine_path(grd), base),
             mesh=None if mesh is None else _relative_to(_machine_path(mesh), base),
+            reader_type=reader_type,
         )
 
 

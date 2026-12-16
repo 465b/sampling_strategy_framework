@@ -141,6 +141,12 @@ model:
   # Particle properties to leave out of the track file.
   tracks_writer_skip_properties: []     # default: []
 
+  # Total water depth (m) below which a node counts as dry, for hindcasts with
+  # no wet/dry flag of their own (SHYFEM). Used by the model and by the
+  # min_flooded_fraction mask alike. Null leaves it to OceanTracker (0.25 m)
+  # and keeps it out of the fingerprint.
+  minimum_total_water_depth: null       # default: null (OceanTracker's 0.25)
+
 # -------------------------------------------------------------- statistics --
 
 # The gridded products the run accumulates. Names must be unique.

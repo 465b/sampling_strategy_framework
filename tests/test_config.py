@@ -426,3 +426,53 @@ def test_start_changes_the_experiment_identity(site_dict, tmp_path):
     a = _load(site_dict, tmp_path).fingerprint()
     site_dict["model"]["start"] = "2018-02-02T00:00:00"
     assert _load(site_dict, tmp_path).fingerprint() != a
+
+
+# --- SHYFEM hindcasts and the dry-node depth --------------------------------
+
+def test_profile_grd_file_resolves_against_the_profile(profile_dict, tmp_path):
+    profile_dict["hindcasts"]["some_hindcast"]["grd_file_name"] = "grids/venlag.grd"
+    entry = _profile(profile_dict, tmp_path).hindcast("some_hindcast")
+    assert entry.grd_file_name == (tmp_path / "grids" / "venlag.grd").resolve()
+
+
+def test_profile_grd_file_and_reader_type_default_to_unset(profile_dict, tmp_path):
+    entry = _profile(profile_dict, tmp_path).hindcast("some_hindcast")
+    assert entry.grd_file_name is None
+    assert entry.reader_type is None
+
+
+def test_profile_reader_type_is_validated(profile_dict, tmp_path):
+    profile_dict["hindcasts"]["some_hindcast"]["reader_type"] = "shyfem"
+    assert _profile(profile_dict, tmp_path).hindcast("some_hindcast").reader_type == "shyfem"
+    profile_dict["hindcasts"]["some_hindcast"]["reader_type"] = "roms"
+    with pytest.raises(ConfigError, match=r"hindcasts\.some_hindcast\.reader_type"):
+        _profile(profile_dict, tmp_path)
+
+
+def test_validate_inputs_reports_a_missing_grd_file(site_dict, tmp_path, profile_dict):
+    (tmp_path / "testsite").mkdir()
+    (tmp_path / "testsite" / "poly.csv").write_text("")
+    (tmp_path / "hindcast").mkdir()
+    profile_dict["hindcasts"]["some_hindcast"]["grd_file_name"] = str(tmp_path / "nope.grd")
+    with pytest.raises(ConfigError, match="grd_file_name"):
+        _load(site_dict, tmp_path).validate_inputs(_profile(profile_dict, tmp_path))
+
+
+def test_minimum_total_water_depth_defaults_to_oceantrackers(site_dict, tmp_path):
+    assert _load(site_dict, tmp_path).model.minimum_total_water_depth is None
+    site_dict["model"]["minimum_total_water_depth"] = 0.1
+    assert _load(site_dict, tmp_path).model.minimum_total_water_depth == 0.1
+    site_dict["model"]["minimum_total_water_depth"] = -1
+    with pytest.raises(ConfigError, match="minimum_total_water_depth"):
+        _load(site_dict, tmp_path)
+
+
+def test_minimum_total_water_depth_only_enters_the_fingerprint_when_set(site_dict, tmp_path):
+    """Unset, it must not change the identity of experiments defined before it
+    existed; set, it changes what the model computes."""
+    unset = _load(site_dict, tmp_path).fingerprint()
+    site_dict["model"]["minimum_total_water_depth"] = None
+    assert _load(site_dict, tmp_path).fingerprint() == unset
+    site_dict["model"]["minimum_total_water_depth"] = 0.1
+    assert _load(site_dict, tmp_path).fingerprint() != unset

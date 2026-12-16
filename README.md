@@ -247,9 +247,14 @@ hindcasts:
     mesh: /path/to/grid.nc          # optional override
 ```
 
-**Two things are still SCHISM-specific**, and say so rather than failing
-obscurely: `release_points.min_flooded_fraction` reads SCHISM's `wetdry_node`
-flag, and hindcast files are ordered by a trailing number in their name.
+**Two things are still format-specific**, and say so rather than failing
+obscurely: `release_points.min_flooded_fraction` reads wet/dry state from the
+files directly (SCHISM's `wetdry_node` flag, or SHYFEM's water level and total
+depth), and hindcast files are ordered by a trailing number in their name.
+
+SHYFEM hindcasts whose files hold no element connectivity need the model's
+`.grd` file named as `grd_file_name:` in the hindcast's profile entry; see
+`profiles/template.yaml`.
 
 
 ## Data

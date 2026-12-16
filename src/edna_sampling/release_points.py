@@ -52,69 +52,186 @@ def _depth_band_polygon(triang, node_depth, depth_range, bbox_poly):
     return band.intersection(bbox_poly)
 
 
-#: variables `_flooded_fraction_polygon` needs, and which only SCHISM has
+# --------------------------------------------------------------------------
+# always-flooded mask
+# --------------------------------------------------------------------------
+#
+# The one step in this package that reads a hindcast directly rather than
+# through OceanTracker: wet/dry state has no format-neutral equivalent that
+# OceanTracker exposes. Each supported format gets a reader that yields a
+# per-time-step node wet flag; turning that into a region is shared, so every
+# format applies the same rule.
+
+#: variables the SCHISM reader needs; only SCHISM output has them
 _SCHISM_VARS = ('SCHISM_hgrid_node_x', 'SCHISM_hgrid_node_y',
                 'SCHISM_hgrid_face_nodes', 'wetdry_node')
 
+#: variables the SHYFEM reader needs (water level and total depth at nodes)
+_SHYFEM_VARS = ('water_level', 'total_depth')
 
-def _require_schism(ds, path):
+#: OceanTracker's default `minimum_total_water_depth`, in m
+_OT_MINIMUM_TOTAL_WATER_DEPTH = 0.25
+
+#: what OceanTracker's SHYFEM reader substitutes for a NaN (dry) water level:
+#: the bed plus this much, in m
+_SHYFEM_DRY_WATER_LEVEL_ABOVE_BED = 0.05
+
+
+def detect_flooded_fraction_reader(paths, reader_type=None):
+    """Which wet/dry reader the flooded-fraction mask should use.
+
+    `reader_type` (from the profile's hindcast entry) wins when given.
+    Otherwise the first file decides: SHYFEM if it has `water_level` and
+    `total_depth`, else SCHISM, whose reader then names any variable it misses.
+    """
+    if reader_type is not None:
+        return reader_type
+    with xr.open_dataset(paths[0]) as ds:
+        if all(v in ds for v in _SHYFEM_VARS):
+            return 'shyfem'
+    return 'schism'
+
+
+def _require_vars(ds, path, names, fmt):
     """Fail with the reason, not with a KeyError three frames down.
 
-    Everything else in this package is hindcast-format agnostic, because
-    OceanTracker's reader does the parsing. This one filter is not: wet/dry
-    state has no equivalent OceanTracker exposes, so it reads SCHISM's own
-    `wetdry_node` flag directly. A ROMS or FVCOM hindcast reaches here only if
-    the config set `min_flooded_fraction`, so name that key in the message.
+    A hindcast in another format reaches here only if the config set
+    `min_flooded_fraction`, so name that key in the message.
     """
-    missing = [v for v in _SCHISM_VARS if v not in ds]
+    missing = [v for v in names if v not in ds]
     if missing:
         raise ValueError(
-            f"release_points.min_flooded_fraction needs SCHISM wet/dry output, and "
+            f"release_points.min_flooded_fraction needs {fmt} wet/dry output, and "
             f"{path} has no {', '.join(missing)}.\n"
-            f"  This is the one filter that is not hindcast-format agnostic: no other "
-            f"format exposes an equivalent flag through OceanTracker.\n"
+            f"  This is the one filter that is not hindcast-format agnostic: it "
+            f"reads wet/dry state from SCHISM or SHYFEM output directly.\n"
             f"  Remove `min_flooded_fraction` from the config to use the depth band "
             f"and model-area polygon alone."
         )
 
 
-def _flooded_fraction_polygon(schism_output_paths, min_flooded_fraction, bbox_poly):
-    """
-    Build a polygon covering only the parts of the domain that are wet at
-    least `min_flooded_fraction` of the time, based on SCHISM's per-node
-    `wetdry_node` flag (0 = wet, 1 = dry) across the given output files.
+def _schism_node_wet(paths):
+    """SCHISM's own per-node flag, `wetdry_node` (0 = wet, 1 = dry).
 
-    Unlike `_depth_band_polygon`, this does NOT use tricontourf: a large
-    fraction of nodes typically sit at exactly frac_wet == 1.0 (a flat
-    plateau right at the threshold we filter on), and tricontourf's
-    marching-triangles level-crossing algorithm silently drops flat regions
-    pinned at the boundary level -- it only fills the thin transitional
-    fringe, undercounting the true always-flooded area by ~100x. Instead,
-    build the region directly as the union of triangles whose vertices are
-    ALL above the threshold, which is exact for this kind of near-binary
-    field and has no such degeneracy.
+    Returns (node_x, node_y, triangles, iterator of (time, node) bool arrays).
+    The mesh comes from the SCHISM file itself, so node order cannot disagree
+    with the flag.
     """
-    with xr.open_dataset(schism_output_paths[0]) as ds0:
-        _require_schism(ds0, schism_output_paths[0])
+    with xr.open_dataset(paths[0]) as ds0:
+        _require_vars(ds0, paths[0], _SCHISM_VARS, 'SCHISM')
         node_x = ds0['SCHISM_hgrid_node_x'].values
         node_y = ds0['SCHISM_hgrid_node_y'].values
-        face_nodes = ds0['SCHISM_hgrid_face_nodes'].values[:, :3].astype(int) - 1
+        triangles = ds0['SCHISM_hgrid_face_nodes'].values[:, :3].astype(int) - 1
 
-    wetdry_sum, n_time_total = None, 0
-    for p in schism_output_paths:
-        with xr.open_dataset(p) as ds:
-            wd = ds['wetdry_node'].values          # (time, n_node), 1 = dry, 0 = wet
-        wetdry_sum = wd.sum(axis=0) if wetdry_sum is None else wetdry_sum + wd.sum(axis=0)
-        n_time_total += wd.shape[0]
-    frac_wet_node = 1 - wetdry_sum / n_time_total
+    def per_file():
+        for p in paths:
+            with xr.open_dataset(p) as ds:
+                _require_vars(ds, p, _SCHISM_VARS, 'SCHISM')
+                yield ds['wetdry_node'].values == 0
+    return node_x, node_y, triangles, per_file()
 
-    node_ok = frac_wet_node >= min_flooded_fraction
-    tri_ok = node_ok[face_nodes].all(axis=1)
-    flooded_polys = [
-        Polygon(np.column_stack([node_x[t], node_y[t]])) for t in face_nodes[tri_ok]
-    ]
-    region = unary_union(flooded_polys)
+
+def _shyfem_node_wet(mesh, paths, minimum_total_water_depth):
+    """Wet/dry from SHYFEM's water level and total depth, as OceanTracker does it.
+
+    SHYFEM output has no wet/dry flag. OceanTracker's SHYFEM reader replaces a
+    NaN water level by the bed + 0.05 m, and calls a node dry when the total
+    water depth `water_level + total_depth` is below `minimum_total_water_depth`
+    (`SHYFEMreader.read_dry_cell_data`). This repeats that.
+
+    The triangles come from `mesh`, which OceanTracker derived from these
+    files, so its node numbering is the files' own (with a `.grd`, OceanTracker
+    maps the grd triangles onto the file nodes, not the other way round). That
+    is checked against the files' node coordinates rather than assumed, because
+    a profile `mesh:` override can point anywhere.
+    """
+    with xr.open_dataset(paths[0]) as ds0:
+        _require_vars(ds0, paths[0], _SHYFEM_VARS, 'SHYFEM')
+        n_nodes = ds0['total_depth'].shape[-1]
+        if n_nodes != mesh.n_nodes:
+            raise ValueError(
+                f"{paths[0]} has {n_nodes} nodes but the mesh has {mesh.n_nodes}. The "
+                f"flooded-fraction mask needs the mesh OceanTracker derived from these "
+                f"files; check the profile's `mesh:` override.")
+        if 'longitude' in ds0 and 'latitude' in ds0:
+            dx = np.abs(ds0['longitude'].values - mesh.node_x).max()
+            dy = np.abs(ds0['latitude'].values - mesh.node_y).max()
+            if max(dx, dy) > 1e-4:
+                raise ValueError(
+                    f"the mesh's nodes are not in the order of {paths[0]} (largest "
+                    f"offset {max(dx, dy):.3g} deg). The flooded-fraction mask needs "
+                    f"the mesh OceanTracker derived from these files; check the "
+                    f"profile's `mesh:` override.")
+
+    def per_file():
+        for p in paths:
+            with xr.open_dataset(p) as ds:
+                _require_vars(ds, p, _SHYFEM_VARS, 'SHYFEM')
+                water_level = np.asarray(ds['water_level'].values, dtype=float)
+                depth = np.asarray(ds['total_depth'].values, dtype=float)
+            if water_level.ndim == 1:                # a single time step
+                water_level = water_level[np.newaxis, :]
+            if depth.ndim == 2:                      # (time, node): OceanTracker
+                depth = depth[0]                     # uses the first record
+            bed = -depth[np.newaxis, :]
+            water_level = np.where(np.isnan(water_level),
+                                   bed + _SHYFEM_DRY_WATER_LEVEL_ABOVE_BED, water_level)
+            yield water_level + depth[np.newaxis, :] >= minimum_total_water_depth
+    return mesh.node_x, mesh.node_y, mesh.triangles, per_file()
+
+
+def _flooded_region(node_x, node_y, triangles, node_wet_per_file,
+                    min_flooded_fraction, bbox_poly):
+    """Union of the triangles that are wet for at least `min_flooded_fraction`
+    of the record, clipped to `bbox_poly`.
+
+    A triangle is wet at a time step only if all three of its nodes are, which
+    is OceanTracker's dry-cell rule (`set_dry_cell_flag_from_tide`: a cell is
+    dry if any node is dry) and SCHISM's element rule. Its flooded fraction is
+    the share of time steps it is wet. At `min_flooded_fraction = 1` this is the
+    same as requiring every node to be always wet.
+
+    Unlike `_depth_band_polygon`, this does NOT use tricontourf: a large
+    fraction of the domain typically sits at exactly 1.0 (a flat plateau right
+    at the threshold we filter on), and tricontourf's marching-triangles
+    level-crossing algorithm silently drops flat regions pinned at the boundary
+    level -- it only fills the thin transitional fringe, undercounting the true
+    always-flooded area by ~100x. Building the region from whole triangles is
+    exact for this kind of near-binary field and has no such degeneracy.
+    """
+    triangles = np.asarray(triangles).astype(np.int64)
+    wet_steps = np.zeros(len(triangles), dtype=np.int64)
+    n_time = 0
+    for node_wet in node_wet_per_file:
+        node_wet = np.asarray(node_wet, dtype=bool)
+        # one time step at a time keeps memory at (n_triangles, 3)
+        for wet_now in node_wet:
+            wet_steps += wet_now[triangles].all(axis=1)
+        n_time += node_wet.shape[0]
+    if n_time == 0:
+        raise ValueError("the hindcast files hold no time steps to compute "
+                         "min_flooded_fraction from")
+
+    keep = wet_steps / n_time >= min_flooded_fraction
+    region = unary_union([
+        Polygon(np.column_stack([node_x[t], node_y[t]])) for t in triangles[keep]
+    ])
     return region.intersection(bbox_poly)
+
+
+def _flooded_fraction_polygon(hindcast_type, hindcast_output_paths, min_flooded_fraction,
+                              bbox_poly, mesh=None, minimum_total_water_depth=None):
+    """The always-flooded region for `hindcast_type` (`schism` or `shyfem`)."""
+    if hindcast_type == 'schism':
+        source = _schism_node_wet(hindcast_output_paths)
+    elif hindcast_type == 'shyfem':
+        if minimum_total_water_depth is None:
+            minimum_total_water_depth = _OT_MINIMUM_TOTAL_WATER_DEPTH
+        source = _shyfem_node_wet(mesh, hindcast_output_paths, minimum_total_water_depth)
+    else:
+        raise ValueError(f"unknown flooded-fraction reader type {hindcast_type!r}; "
+                         f"expected 'schism' or 'shyfem'")
+    return _flooded_region(*source, min_flooded_fraction, bbox_poly)
 
 
 def _random_points_in_polygon(region, n_points, rng):
@@ -261,22 +378,33 @@ def generate_release_locations_using_lloyd_relax(
     cv_target=0.05,
     max_iter=100,
     seed=None,
-    schism_output_paths=None,
+    hindcast_output_paths=None,
+    hindcast_type=None,
     min_flooded_fraction=None,
+    minimum_total_water_depth=None,
     echo=None,
 ):
     """
-    schism_output_paths (list[str] or None): paths to SCHISM `schout_*.nc`
-        files to compute flooded-fraction from. Required if
+    hindcast_output_paths (list[str] or None): paths to the hindcast files to
+        compute the flooded fraction from. Required if `min_flooded_fraction`
+        is set.
+    hindcast_type (str or None): `'schism'` or `'shyfem'`, which wet/dry reader
+        the flooded-fraction mask uses. None detects it from the first file
+        (see `detect_flooded_fraction_reader`). Ignored unless
         `min_flooded_fraction` is set.
-    min_flooded_fraction (float or None): minimum fraction of the SCHISM
-        record (0-1) a location must be wet (`wetdry_node == 0`) to be
-        eligible for a release point, in addition to `depth_range`. E.g.
-        1.0 restricts releases to locations that are never dry across the
+    min_flooded_fraction (float or None): minimum fraction of the hindcast
+        record (0-1) a mesh triangle must be wet to be eligible for a release
+        point, in addition to `depth_range`. A triangle is wet at a time step
+        when all three of its nodes are: SCHISM's `wetdry_node == 0`, or for
+        SHYFEM a total water depth of at least `minimum_total_water_depth`.
+        E.g. 1.0 restricts releases to locations that are never dry across the
         given files — keeps release points off intertidal flats that would
         otherwise sit right at the edge of `depth_range` but spend part of
         the time out of the water. None (default) disables this filter,
         matching the original behaviour.
+    minimum_total_water_depth (float or None): SHYFEM only, the total water
+        depth (m) below which a node is dry. None uses OceanTracker's default,
+        0.25 m; set it to whatever the model run uses.
     echo (callable or None): where to report how the relaxation settled. None
         (default) is silent.
 
@@ -306,13 +434,16 @@ def generate_release_locations_using_lloyd_relax(
         )
 
     if min_flooded_fraction is not None:
-        if not schism_output_paths:
+        if not hindcast_output_paths:
             raise ValueError(
-                "schism_output_paths is required when min_flooded_fraction is set."
+                "hindcast_output_paths is required when min_flooded_fraction is set."
             )
+
+        if hindcast_type is None:
+            hindcast_type = detect_flooded_fraction_reader(hindcast_output_paths)
         flooded_region = _flooded_fraction_polygon(
-            schism_output_paths, min_flooded_fraction, bbox_poly
-        )
+            hindcast_type, hindcast_output_paths, min_flooded_fraction, bbox_poly,
+            mesh=mesh, minimum_total_water_depth=minimum_total_water_depth)
         region = region.intersection(flooded_region)
         if region.is_empty:
             raise ValueError(

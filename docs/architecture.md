@@ -131,10 +131,11 @@ usable standalone.
 
 This is where format-independence actually comes from. Nothing in this package
 parses a hindcast: the reader detects SCHISM / ROMS / FVCOM / DELFT3D-FM from
-the files themselves. Two SCHISM-specific things remain, both of them optional
+the files themselves. Two format-specific things remain, both of them optional
 or cosmetic, and both announce themselves rather than failing obscurely:
-`min_flooded_fraction` reads the `wetdry_node` flag, and hindcast files are
-ordered by a trailing number in their filename.
+`min_flooded_fraction` reads wet/dry state directly (SCHISM's `wetdry_node`
+flag, or SHYFEM's water level and total depth), and hindcast files are ordered
+by a trailing number in their filename.
 
 `load_mesh` also accepts a mesh you already have — its own format, an
 OceanTracker `grid000.nc`, or a raw SCHISM file — which is what a profile's
@@ -152,7 +153,7 @@ wet/dry state). That is also why those caches are no longer committed.
 ```
 depth-band polygon (from the mesh's water_depth)
   ∩ model-area polygon (<site>/target_area.csv)
-  ∩ always-flooded polygon (SCHISM wetdry_node, min_flooded_fraction)
+  ∩ always-flooded polygon (SCHISM wetdry_node or SHYFEM water level, min_flooded_fraction)
 ```
 
 then spreads `n` points over it by Lloyd relaxation (clipped Voronoi → centroid,

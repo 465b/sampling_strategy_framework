@@ -18,6 +18,29 @@ hindcasts:
   # my_other_hindcast: /path/to/other/hindcast
   # file_mask: "only_these_files_*.nc"
 
+  # Optional keys of a hindcast entry:
+  #
+  #   mesh: /path/to/grid.nc
+  #     Use this mesh instead of deriving one from the hindcast (`edna mesh`).
+  #
+  #   grd_file_name: /path/to/model.grd
+  #     SHYFEM only: the SHYFEM `.grd` grid file. Needed when the hindcast files
+  #     hold no element connectivity (no `element_index`), as in the EMERGE
+  #     Adriatic/Venice hindcasts; OceanTracker rebuilds the triangles from it.
+  #     A relative path is resolved against this profile's directory.
+  #
+  #   reader_type: schism | shyfem
+  #     Only read by `release_points.min_flooded_fraction`, the one step that
+  #     reads wet/dry state from the files directly instead of through
+  #     OceanTracker. Unset (the default), it is detected from the variables in
+  #     the first file. OceanTracker detects the format on its own regardless.
+  #
+  # venice_lagoon:
+  #   input_dir: /path/to/shyfem/output
+  #   file_mask: "*.nc"
+  #   grd_file_name: /path/to/venlag.grd
+  #   reader_type: shyfem
+
 
 # Where run output is written. One subdirectory per run: <output_root>/<run_name>/
 output_root: /path/to/output
