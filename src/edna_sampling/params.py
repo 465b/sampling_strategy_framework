@@ -1,9 +1,11 @@
 """Turn a site config + machine profile into an OceanTracker parameter dict.
 
 `build_params` is deliberately pure: it creates no directories, claims no chunk
-numbers and touches no filesystem. Everything it needs is an argument, so the
-whole translation from "what the experiment is" to "what OceanTracker is told"
-is unit-testable without a hindcast, a cluster or a model run.
+numbers and reads nothing but, for a statistics grid laid over the domain
+(`extent: domain`), the site's own polygon. Everything else it needs is an
+argument, so the whole translation from "what the experiment is" to "what
+OceanTracker is told" is unit-testable without a hindcast, a cluster or a model
+run.
 
 Chunk numbers are 1-based, matching the existing `<run_name>_chunk_NNN` output
 directories that `edna_sampling.stats.StatsData` reads. Chunk *n* always covers
@@ -14,11 +16,11 @@ start - which is what made the previous fcntl-counter scheme irreproducible.
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
 from typing import Any, Sequence
 
-from edna_sampling.config import ConfigError, MachineProfile, SiteConfig, StatsSpec
+from edna_sampling.config import (ConfigError, MachineProfile, SiteConfig, StatsGrid,
+                                  StatsSpec)
 
 __all__ = ["build_params", "chunk_slice", "chunk_run_name", "root_output_dir", "n_chunks",
            "DNA_COPIES", "stats_variable"]
@@ -67,25 +69,27 @@ def root_output_dir(site: SiteConfig, profile: MachineProfile) -> Path:
     return Path(profile.output_root) / site.run_name
 
 
-def _stats_params(spec: StatsSpec, update_interval: float,
+def _stats_params(spec: StatsSpec, grid: StatsGrid, update_interval: float,
                   sum_properties: Sequence[str] = ()) -> dict[str, Any]:
     """One entry of OceanTracker's `particle_statistics` list.
 
-    Optional settings are only emitted when set, so the generated dict does not
-    pin down parameters the config did not express an opinion about.
-    `sum_properties` are particle properties to sum per cell (written as
-    `sum_<name>`), merged with any `particle_property_list` in `extra`.
+    `grid` is the statistic's resolved horizontal grid (`SiteConfig.stats_grids`),
+    which is the same thing as the spec's own fields for a grid given in the
+    hindcast's units. Optional settings are only emitted when set, so the
+    generated dict does not pin down parameters the config did not express an
+    opinion about. `sum_properties` are particle properties to sum per cell
+    (written as `sum_<name>`), merged with any `particle_property_list` in `extra`.
     """
     p: dict[str, Any] = {
         "name": spec.name,
         "class_name": _STATS_CLASS[spec.kind],
         "update_interval": update_interval,
         "status_list": list(spec.status_list),
-        "grid_center": list(spec.grid_center),
-        "rows": spec.rows,
-        "cols": spec.cols,
-        "span_x": spec.span[0],
-        "span_y": spec.span[1],
+        "grid_center": list(grid.center),
+        "rows": grid.rows,
+        "cols": grid.cols,
+        "span_x": grid.span[0],
+        "span_y": grid.span[1],
         "write_connectivity": spec.write_connectivity,
         "release_group_centered_grids": spec.release_group_centered_grids,
     }
@@ -153,7 +157,7 @@ def _release_groups(site: SiteConfig, points: Sequence[Sequence[float]],
 
 
 def _decay_params(site: SiteConfig) -> dict[str, Any]:
-    """The eDNA decay, exponential at the configured half-life either way.
+    """The eDNA decay, exponential at the configured rate (or half-life) either way.
 
     `copies`: OceanTracker's `BinomialDecay`. Each particle carries
     `copies_per_particle` copies as the particle property `dna_copies`; every
@@ -161,7 +165,7 @@ def _decay_params(site: SiteConfig) -> dict[str, Any]:
     with its last copy. `particles`: `CullRate`, the whole particle dies at that
     rate.
     """
-    rate = math.log(2) / (site.model.edna_half_life_hours * 3600.0)
+    rate = site.model.decay_rate
     if site.model.decay_mode == "copies":
         return {
             "name": "eDNA decay",
@@ -223,9 +227,7 @@ def build_params(
         # one directory per chunk; root_output_dir + output_file_base, which
         # meant the same, are deprecated since oceantracker 0.5.3.12
         "run_output_dir": str(out_dir / chunk_run_name(site, chunk_number)),
-        "processors": model.processors,
-        "particle_buffer_initial_size": int(
-            site.particle_buffer_size * site.chunking.release_groups_per_chunk),
+        "particle_buffer_initial_size": site.particle_buffer_size,
         "max_run_duration": model.duration_hours * 3600.0,
         "time_step": model.time_step,
         "write_tracks": model.write_tracks,
@@ -238,10 +240,15 @@ def build_params(
         },
         "release_groups": _release_groups(site, chunk_points, sl.start),
         "particle_statistics": [
-            _stats_params(s, model.output_time_interval,
+            _stats_params(s, site.stats_grids[s.name], model.output_time_interval,
                           (DNA_COPIES,) if model.decay_mode == "copies" else ())
             for s in site.stats],
     }
+
+    # threads per run: a property of the machine, so the profile's. Unset leaves
+    # it to OceanTracker, which uses every physical core.
+    if profile.processors is not None:
+        params["processors"] = profile.processors
 
     # optional overrides: passed on only when set, so unset means OceanTracker's
     # default rather than whatever placeholder this package might pick

@@ -208,3 +208,13 @@ def test_verbose_streams_instead_of_logging(small_site, prof, monkeypatch):
     _noisy(monkeypatch)
     _run(small_site, prof, [1], monkeypatch, verbose=True)
     assert not (root_output_dir(small_site, prof) / "logs").exists()
+
+
+def test_parallel_chunks_without_a_thread_count_are_warned_about(small_site, prof,
+                                                                 monkeypatch):
+    """Every concurrent chunk would otherwise use every core."""
+    _noisy(monkeypatch, lines=1)
+    said, _ = _run(small_site, prof, [1], monkeypatch, n_parallel=2)
+    assert any("sets no `processors`" in line for line in said)
+    said, _ = _run(small_site, prof, [1], monkeypatch, n_parallel=1)
+    assert not any("processors" in line for line in said)

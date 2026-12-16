@@ -145,3 +145,27 @@ def test_the_map_marks_only_stations_that_add_coverage(fake_condensed, tmp_path,
     xs, label = plotted[0]
     assert len(xs) == 2, "only the two useful stations should be marked"
     assert "add nothing" in label
+
+
+def test_the_comparison_decides_a_sample_exactly_at_the_threshold(fake_condensed):
+    """Every nonzero cell holds exactly 10 copies."""
+    at_least = _results(fake_condensed, threshold_copies=10.0)
+    assert at_least["sources_covered"] == 3
+    assert at_least["detection"]["comparison"] == ">="
+    strictly = _results(fake_condensed, threshold_copies=10.0, comparison=">")
+    assert strictly["sources_covered"] == 0
+
+
+def test_the_genetic_budget_reaches_the_optimiser(fake_condensed, monkeypatch):
+    import edna_sampling.detection as detection
+    seen = []
+    real = detection.genetic_algorithm
+
+    def spy(det, k, **kw):
+        seen.append((kw["population_size"], kw["n_generations"]))
+        return real(det, k, **kw)
+    monkeypatch.setattr(detection, "genetic_algorithm", spy)
+    _results(fake_condensed, optimizer="genetic",
+             optimizer_options={"population_size": 6, "n_generations": 3})
+    # the headline selection and every point of the coverage curve
+    assert len(seen) == 1 + 3 and set(seen) == {(6, 3)}

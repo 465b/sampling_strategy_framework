@@ -37,7 +37,7 @@ alone does not identify a development checkout.
 | | holds |
 |---|---|
 | **site config** `experiments/<site>/config.yml` | what the experiment *is*: geometry, sources, model settings, statistics |
-| **machine profile** `profiles/<machine>.yaml` | where things live on *one computer*: hindcast locations, output root, parallelism |
+| **machine profile** `profiles/<machine>.yaml` | where things live on *one computer*: hindcast locations, output root, parallelism (`processors` threads per chunk, `local.n_parallel_jobs` chunks at once) |
 
 A site config may not contain an absolute path.
 It names a hindcast, and the profile resolves it. This is what lets
@@ -134,9 +134,28 @@ A chunk counts as complete only if it has `caseInfo.json` *and* a statistics
 file per configured statistic, so a job that died partway is reported as
 `partial` and picked up by `--resume`.
 
+OceanTracker writes the hindcast's grid (`grid000.nc`, 27 MB for the Hauraki
+Gulf) into every chunk. Once a chunk has finished, its copy is replaced by a
+symlink to a single `grid000.nc` in the run directory, which `condense` reads;
+copy that file along with the chunks when moving a run. Set
+`model.grid_file_per_chunk: true` to keep a copy per chunk.
+
+**Parallelism** is the machine profile's: `processors` threads per chunk, and
+`local.n_parallel_jobs` chunks at once. OceanTracker scales poorly with threads,
+so a few threads per chunk and many chunks at once is usually fastest, as far as
+memory allows. Neither is part of the site config, so neither changes its
+fingerprint.
+
+**Particle buffer.** OceanTracker keeps dead particles in its buffer until they
+are a quarter of it, so a run holds up to a third more particles than are
+alive. The buffer is sized for that peak, times `model.particle_buffer_margin`
+(1.05); a buffer that fills up is reallocated at twice the size. `edna info`
+shows the numbers.
+
 **Sizing.** Start with "coarse" prototype. Low number of sources (<100), coarse statistic grids (<100x100 cells) and use a high "copies_per_particle" values (>100)
 
-**Decay.** By default (`model.decay_mode: copies`) each particle carries
+**Decay** is given as `model.edna_half_life_hours` or `model.decay_rate_per_hour`
+(one of the two). By default (`model.decay_mode: copies`) each particle carries
 `copies_per_particle` DNA copies that decay one by one (OceanTracker's
 `BinomialDecay`), and the statistics sum the copies. A coarse run therefore
 still resolves single copies, but its particles live much longer than the
@@ -169,6 +188,21 @@ the optimiser always returns exactly the number you asked for, and past
 saturation the surplus lands on an arbitrary cell.
 
 There is an option to record 3D statistics as well to e.g. manually analyse horizontal tows.
+
+**Statistics grids** are given either in the hindcast's units (`grid_center`,
+`rows`, `cols`, `span`, degrees on a lon/lat hindcast) or in metres:
+
+```yaml
+stats:
+  - name: full_column
+    kind: gridded_2d
+    cell_size_m: 25          # square cells
+    extent: domain           # the site's polygon, or [x_min, y_min, x_max, y_max]
+    extent_buffer_m: 2000    # widen the extent by this on every side
+```
+
+The metric form keeps the cell size comparable between sites; `edna info` shows
+the cell size in metres either way.
 
 ## Driving it from Python
 
@@ -224,14 +258,19 @@ An optional `analysis:` block in the site config defines the generic output.
 ```yaml
 analysis:
   statistic: around_cape_rodney_2D   # required only if the config defines several
+  drop_last_layers: 0                # gridded_3d only: last layers left out of the tow window
   detection:
     threshold_copies: 10             # K0*: copies needed in the sample elute
+    comparison: ">="                 # or ">" (quoted): must the threshold be exceeded?
     sample_volume_m3: 1.0            # physical volume one sample represents
-    individuals_per_source: 100      # colony size per potential source
+    individuals_per_source: 1        # shedding individuals per potential source
   optimizer:
     kind: greedy                     # greedy | greedy_reference | simulated_annealing | genetic
     n_stations: 3
     random_seed: 0
+    genetic:                         # search budget, kind: genetic only
+      population_size: 200
+      n_generations: 400
   sweeps:
     coverage_levels: [0.125, 0.25, 0.5, 0.75]
     n_stations_max: 10
@@ -293,18 +332,21 @@ is shown so you can disagree with it before spending hours.
 
 ```console
 $ edna info examples/cape_rodney/config.yml --profile desktop
-experiment   v00_cape_rodney   (fingerprint a58c2956a34c)
+experiment   v00_cape_rodney   (fingerprint 28f946bb5ca1)
+config       .../examples/cape_rodney/config.yml
 polygon      .../examples/cape_rodney/target_area.csv
 hindcast     hauraki_gulf  ->  /.../2018/01/schout_*.nc
 mesh         /.../meshes/hauraki_gulf.nc  [not derived yet - run `edna mesh`]
 sources      100 points, depth 0-30 m, seed 42, min_flooded_fraction 1
-release      333 particles every 120 s (1000 copies each)
-duration     48 h from 2018-01-01T00:00:00, eDNA half-life 6 h
-particles    ~86,137 alive per source at the end of the run; buffer 103,365 (derived)
+release      3333 particles every 120 s (100 copies each)
+duration     48 h from 2018-01-01T01:00:00, eDNA half-life 6 h (decay rate 0.1155 /h), each copy decays (BinomialDecay)
+particles    ~4,180,701 alive per source at the end of the run; buffer 5,859,981 per chunk (derived) = ~5,580,934 in the buffer at peak, dead ones included, x 1.05
 chunks       100 x 1 release group(s)
-stats        around_cape_rodney_2D  gridded_2d  250x250 @ 174.822,-36.278 [whole column]
-detection    >= 10 copies in 100000 m3 filtered (100 individuals x 1000 copies x 1 m3)
+stats        around_cape_rodney_2D  gridded_2d  250x250 @ 174.822,-36.278, cells 17.9 x 22.2 m [whole column]
+detection    >= 10 copies in 1 m3 filtered (1 individuals x 1 m3)
 stations     3 via greedy (seed 0)
+profile      desktop
+parallelism  4 thread(s) per chunk, 12 chunk(s) at once
 output       /.../v00_cape_rodney
 points       .../v00_cape_rodney_lloyd_points.csv  [not generated yet]
 ```
@@ -364,7 +406,7 @@ to run an individual chunk.
 $ edna status examples/cape_rodney/config.yml --profile desktop
 v00_cape_rodney  ->  /.../v00_cape_rodney
   complete 100/100   partial 0   missing 0
-  started 2026-09-15T09:12:44+12:00 fingerprint a58c2956a34c
+  started 2026-09-15T09:12:44+12:00 fingerprint 28f946bb5ca1
 
 $ edna submit examples/cape_rodney/config.yml --profile desktop --resume
 v00_cape_rodney: all 100 chunks already complete

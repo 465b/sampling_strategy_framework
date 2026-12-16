@@ -105,11 +105,15 @@ model:
   # How long the run covers, in hours.
   duration_hours: 48
 
-  # eDNA decay half-life in hours. The copies decay exponentially:
-  #     dN/dt = R - alpha*N,  alpha = ln(2)/half_life
+  # eDNA decay, as a half-life in hours OR a rate per hour - exactly one of the
+  # two (rate = ln(2) / half-life; 6 h is 0.1155 /h). The copies decay
+  # exponentially:
+  #     dN/dt = R - alpha*N,  alpha = decay rate = ln(2)/half_life
   #     N(t)  = (R/alpha) * (1 - exp(-alpha*t))
-  # so the number of copies saturates at R/alpha.
+  # so the number of copies saturates at R/alpha. The one not used stays out of
+  # the fingerprint.
   edna_half_life_hours: 6
+  # decay_rate_per_hour: 0.1155         # alternative to edna_half_life_hours
 
   # How that decay is applied to particles:
   #   copies     each particle carries copies_per_particle copies, every copy
@@ -121,7 +125,7 @@ model:
   # `copies` keeps far more particles alive: at 1000 copies a particle typically
   # outlives a 48 h run, so every particle released stays in the buffer (~5x
   # the `particles` count at a 6 h half-life). The particle buffer is derived
-  # from the expected number alive in either mode, plus a 1.2 margin.
+  # from the expected number alive in either mode (see particle_buffer_margin).
   decay_mode: copies                    # default: copies
 
   # Bed friction velocity below which settled particles are NOT resuspended, in
@@ -137,14 +141,24 @@ model:
   # Seconds between statistics updates.
   output_time_interval: 3600            # default: 3600.0
 
-  # Threads OceanTracker uses WITHIN one chunk. Multiply by the profile's
-  # local.n_parallel_jobs for the real load on the machine - that product
-  # oversubscribing the cores is the usual cause of a slow run.
-  processors: 4                         # default: 20
+  # (Threads per run are not set here: they belong to the machine, so they are
+  # the machine profile's `processors`.)
+  #
+  # The settings from particle_buffer_per_release_group to grid_file_per_chunk
+  # below change memory, disk or logging only, not what is computed, so none of
+  # them is part of the config fingerprint: changing one mid-run is safe.
 
-  # Override the particle buffer. Left null it is derived from the decay physics
-  # above, which is almost always right; set it only to diagnose a buffer error.
+  # Override the particle buffer, per release group. Left null it is derived
+  # from the decay physics above, which is almost always right; set it only to
+  # diagnose a buffer error.
   particle_buffer_per_release_group: null   # default: null (derive it)
+
+  # Headroom on the derived buffer, >= 1. The derived size is the expected peak
+  # number of particles in OceanTracker's buffer - the live ones plus the dead
+  # it keeps until they are a quarter of the buffer - times this. A buffer that
+  # fills up is reallocated at double the size, so too small costs 2-3x the
+  # memory.
+  particle_buffer_margin: 1.05          # default: null (1.05)
 
   # Hindcast time steps OceanTracker holds in memory.
   time_buffer_size: 25                  # default: 25
@@ -157,6 +171,12 @@ model:
 
   # Particle properties to leave out of the track file.
   tracks_writer_skip_properties: []     # default: []
+
+  # OceanTracker writes the hindcast's grid (grid000.nc, 27 MB for the Hauraki
+  # Gulf) into every chunk. With false, a finished chunk's copy is replaced by a
+  # symlink to one shared copy in the run directory, so copy that file along
+  # with the chunks.
+  grid_file_per_chunk: false            # default: false
 
   # Total water depth (m) below which a node counts as dry, for hindcasts with
   # no wet/dry flag of their own (SHYFEM). Used by the model and by the
@@ -197,14 +217,14 @@ stats:
   - name: whole_column_2D
     kind: gridded_2d                    # gridded_2d | gridded_3d
 
-    # [lon, lat] centre of the statistics grid.
-    grid_center: [174.82211, -36.27802]
-
+    # The horizontal grid, one of two ways. Either in the hindcast's own units
+    # (degrees for a lon/lat hindcast), as here:
+    grid_center: [174.82211, -36.27802] # [lon, lat] centre of the grid
     rows: 250                           # grid cells in y
     cols: 250                           # grid cells in x
-
-    # [span_x, span_y] of the grid in DEGREES, not metres.
-    span: [0.05, 0.05]
+    span: [0.05, 0.05]                  # [span_x, span_y], DEGREES, not metres
+    # ...or in metres, as in the next entry: square cells of cell_size_m
+    # covering an extent, which keeps the cell size comparable across sites.
 
     # ISO-8601 window the statistic accumulates over. QUOTE THEM. Must lie
     # inside the model run window or the statistic comes back empty.
@@ -241,10 +261,16 @@ stats:
   # -- 2D, tow below the surface --------------------------------------------
   - name: surface_tow_2D
     kind: gridded_2d
-    grid_center: [174.82211, -36.27802]
-    rows: 250
-    cols: 250
-    span: [0.05, 0.05]
+    # A grid in metres. Cells of cell_size_m x cell_size_m covering the extent's
+    # bounding box widened by extent_buffer_m on every side, rounded up to whole
+    # cells and centred on the box. On a lon/lat hindcast the size is converted
+    # to degrees at the box's centre latitude, the way OceanTracker converts
+    # back, so its cell_area there is cell_size_m^2.
+    cell_size_m: 25
+    # `domain` (the polygon above) or [x_min, y_min, x_max, y_max] in the
+    # hindcast's coordinates.
+    extent: domain                      # default: domain
+    extent_buffer_m: 2000               # default: 0
     # Tow window depth below the INSTANTANEOUS surface, in metres. Evaluated per
     # particle per step, which is how a 2D stat expresses a tow.
     near_seasurface: 5.0                # default: null
@@ -304,8 +330,8 @@ chunking:
 
 # ---------------------------------------------------------------- analysis --
 
-# How the run's output becomes figures. Every key has a default, so the whole
-# block may be deleted.
+# How the run's output is condensed and becomes figures. Every key has a
+# default, so the whole block may be deleted.
 #
 # Deliberately EXCLUDED from the config fingerprint: none of it changes what the
 # model computes, so re-deciding a detection threshold must not invalidate a
@@ -314,6 +340,12 @@ analysis:
   # Which `stats` entry to analyse. Required only when several are defined -
   # as in this file.
   statistic: whole_column_2D            # default: null
+
+  # For a gridded_3d statistic: how many of its last (highest-index) layers to
+  # leave out of the tow window when condensing. With layers measured from the
+  # surface those are the deepest, where a layer straddling the bed is part
+  # seabed. Ignored for gridded_2d.
+  drop_last_layers: 0                   # default: 0
 
   # When a sample counts as a detection:
   #     concentration [copies/m3] * filtered_volume [m3] > threshold_copies
@@ -324,11 +356,16 @@ analysis:
     # Copies needed in the sample elute to call a detection.
     threshold_copies: 10.0              # default: 10.0
 
+    # ">=" : reaching the threshold is a detection; ">" : it must be exceeded.
+    # QUOTE IT - unquoted, YAML reads a leading > as the start of a text block.
+    comparison: ">="                    # default: ">="
+
     # Physical water volume one sample represents.
     sample_volume_m3: 1.0               # default: 1.0
 
-    # Colony size: how many shedding individuals one release point stands for.
-    individuals_per_source: 100.0       # default: 100.0
+    # How many shedding individuals one release point stands for. The model
+    # runs one; concentrations scale linearly with this.
+    individuals_per_source: 1.0         # default: 1.0
 
   # Which optimiser places the sampling stations.
   optimizer:
@@ -340,6 +377,12 @@ analysis:
     n_stations: 3                       # default: 3
 
     random_seed: 0                      # default: 0
+
+    # Search budget of `kind: genetic`, ignored by the others: about
+    # population_size x n_generations coverage evaluations per optimisation.
+    genetic:
+      population_size: 200              # default: 200
+      n_generations: 400                # default: 400
 
   # Ranges the diagnostic figures sweep over.
   sweeps:

@@ -131,13 +131,27 @@ class _Chunk:
     group_name: str
 
 
-def _tow_depth(spec) -> float:
+def _analysed_layers(spec, drop_last_layers: int = 0) -> int:
+    """How many of a `gridded_3d` statistic's layers form the tow window: all of
+    them less `drop_last_layers` (`analysis.drop_last_layers`)."""
+    n = int(spec.layers) - int(drop_last_layers)
+    if n < 1:
+        raise ConfigError(
+            f"analysis.drop_last_layers = {drop_last_layers} leaves no layer of statistic "
+            f"{spec.name!r}, which has {spec.layers}.")
+    return n
+
+
+def _tow_depth(spec, drop_last_layers: int = 0) -> float:
     """How thick the tow window is, in metres, for either kind of statistic.
 
     `inf` means the tow spans the whole water column, which is what a `gridded_2d`
     statistic with no vertical selection counts. `effective_volume` clips the
     bathymetry at this value, so an infinite window simply gives the full column
     depth - no special case needed there.
+
+    For a `gridded_3d` statistic it is the thickness of the layers kept after
+    dropping the last `drop_last_layers`.
     """
     if spec.kind == "gridded_2d":
         if spec.near_seasurface is not None:
@@ -148,18 +162,17 @@ def _tow_depth(spec) -> float:
     if spec.z_max is None or spec.z_min is None or not spec.layers:
         raise ConfigError(
             f"statistic {spec.name!r}: gridded_3d needs layers, z_min and z_max.")
-    # the analysis window is layers 0..layers-2, i.e. one layer short of the full
-    # range - see DEPTH_INDEX_RANGE in 2026_07_22_paper_figures.ipynb
     dz = (float(spec.z_max) - float(spec.z_min)) / int(spec.layers)
-    return dz * (int(spec.layers) - 1)
+    return dz * _analysed_layers(spec, drop_last_layers)
 
 
 def _read_chunk(path: Path, spec, variable: str = "count",
-                copies_per_particle: float = 1.0) -> _Chunk:
+                copies_per_particle: float = 1.0, drop_last_layers: int = 0) -> _Chunk:
     """One chunk's statistic for `spec`, as DNA copies per cell.
 
     `variable` is `sum_dna_copies` (already copies) or `count` (particles,
-    scaled by `copies_per_particle`); see `params.stats_variable`.
+    scaled by `copies_per_particle`); see `params.stats_variable`. A 3D
+    statistic is summed over its layers less the last `drop_last_layers`.
     """
     import xarray as xr
 
@@ -179,7 +192,7 @@ def _read_chunk(path: Path, spec, variable: str = "count",
             f"Condensing several groups per chunk is not implemented.")
     counts = counts[:, 0]
     if spec.kind == "gridded_3d":
-        counts = counts[..., :int(spec.layers) - 1].sum(axis=-1)
+        counts = counts[..., :_analysed_layers(spec, drop_last_layers)].sum(axis=-1)
     name = str(names[0]) if names is not None and len(names) else path.parent.name
     return _Chunk(counts=counts.astype(np.float64), times=times, group_name=name)
 
@@ -197,16 +210,21 @@ def condense(site: SiteConfig, profile: MachineProfile, *, out: Path | None = No
              subsample: int = 5, policy: str = "weight", echo=print) -> Path:
     """Stitch a run's chunks into one self-describing netCDF file.
 
-    Reads `grid000.nc` once rather than once per chunk: it is 27 MB copied
-    identically into all 400 chunk directories, and re-reading it is most of the
-    hour the notebook's loader spends.
+    Reads `grid000.nc` once rather than once per chunk: re-reading it is most of
+    the hour the notebook's loader spent. It is the run directory's shared copy
+    (see `pipeline.share_grid_file`) when there is one, else the first complete
+    chunk's own.
+
+    A 3D statistic is summed over its layers less `analysis.drop_last_layers`.
     """
     import xarray as xr
 
     from edna_sampling.backends import COMPLETE, chunk_dir, run_status
-    from edna_sampling.params import stats_variable
+    from edna_sampling.params import root_output_dir, stats_variable
+    from edna_sampling.pipeline import GRID_FILE
 
     spec = site.statistic()
+    drop = site.analysis.drop_last_layers if spec.kind == "gridded_3d" else 0
     variable = stats_variable(site)
     status = run_status(site, profile)
     done = sorted(status[COMPLETE])
@@ -219,9 +237,14 @@ def condense(site: SiteConfig, profile: MachineProfile, *, out: Path | None = No
              f"missing {site.n_chunks - len(done)}")
 
     first = chunk_dir(site, profile, done[0])
-    grid_file = first / "grid000.nc"
+    grid_file = root_output_dir(site, profile) / GRID_FILE
     if not grid_file.is_file():
-        raise ConfigError(f"no grid file at {grid_file}")
+        grid_file = first / GRID_FILE          # a chunk's own copy, if it kept one
+    if not grid_file.is_file():
+        raise ConfigError(
+            f"no grid file: neither {root_output_dir(site, profile) / GRID_FILE} nor "
+            f"{first / GRID_FILE} exists. If the chunks were copied from another "
+            f"machine, copy the run directory's {GRID_FILE} too.")
     with xr.open_dataset(grid_file) as g:
         x_grid = g["x"].values[:, 0]
         y_grid = g["x"].values[:, 1]
@@ -238,7 +261,7 @@ def condense(site: SiteConfig, profile: MachineProfile, *, out: Path | None = No
         y_stats = ds["y"].values[0]
         cell_area = ds["cell_area"].values[0]
 
-    tow = _tow_depth(spec)
+    tow = _tow_depth(spec, drop)
     tow_label = "whole column" if not math.isfinite(tow) else f"{tow:g} m"
     echo(f"  tow window {tow_label}, effective volume at {subsample}x{subsample} "
          f"sub-points, policy {policy}")
@@ -262,7 +285,8 @@ def condense(site: SiteConfig, profile: MachineProfile, *, out: Path | None = No
         matches = sorted(d.glob(f"stats_*{spec.name}.nc"))
         if not matches:
             raise ConfigError(f"chunk {n}: no statistics file for {spec.name!r}")
-        chunk = _read_chunk(matches[0], spec, variable, site.source.copies_per_particle)
+        chunk = _read_chunk(matches[0], spec, variable, site.source.copies_per_particle,
+                            drop)
         if conc is None:
             times = chunk.times
             conc = np.zeros((len(chunk.times), len(done)) + chunk.counts.shape[1:],
@@ -305,6 +329,7 @@ def condense(site: SiteConfig, profile: MachineProfile, *, out: Path | None = No
             "statistic": spec.name,
             "statistic_kind": spec.kind,
             "tow_depth_m": tow,
+            "layers_dropped": drop,
             "partial_cell_policy": policy,
             "volume_subsample": subsample,
             "decay_mode": site.model.decay_mode,

@@ -36,7 +36,6 @@ model:
   edna_half_life_hours: 6
   critical_friction_velocity: 0.000 # always resuspend
   output_time_interval: 3600
-  processors: 4
 
 stats:
   - name: around_cape_rodney_2D

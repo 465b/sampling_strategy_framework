@@ -108,8 +108,12 @@ def write_manifest(site: SiteConfig, profile: MachineProfile,
         "release_groups_per_chunk": site.chunking.release_groups_per_chunk,
         "config_path": str(site.source_path),
         "config": json.loads(json.dumps(asdict(site), default=str)),
+        # how it was run, which is not part of the experiment: recorded, but not
+        # checked by `check_manifest`, so chunks may run with other settings
         "profile": {"name": profile.name,
-                    "path": str(profile.source_path) if profile.source_path else None},
+                    "path": str(profile.source_path) if profile.source_path else None,
+                    "processors": profile.processors,
+                    "n_parallel_jobs": profile.n_parallel_jobs},
         "release_points": {
             "path": str(release_points_file),
             "n": site.release_points.n,

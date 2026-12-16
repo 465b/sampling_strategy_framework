@@ -28,24 +28,27 @@ from edna_sampling.detection import optimize_stations
 
 def site_results(ds, *, filtered_volume, threshold_copies, n_stations,
                  optimizer="greedy", random_seed=0, k_max=10, time_index=None,
-                 ):
+                 comparison=">=", optimizer_options=None):
     """Everything one site's figures need, computed once.
 
     `ds` is an open condensed dataset. `time_index` selects the snapshot the
     station choice is made on; the default is the time with the largest total
     detectable area, which is the most favourable moment to sample and so the one
-    the headline station count refers to.
+    the headline station count refers to. `comparison` is the detection test
+    (see `analysis.detectable`); `optimizer_options` go to the optimiser.
     """
     conc = ds["conc_vert_avg"].values
     cell_area = ds["cell_area"].values
-    det = detectable(conc, filtered_volume, threshold_copies)
+    det = detectable(conc, filtered_volume, threshold_copies, comparison)
+    options = dict(optimizer_options or {})
 
     footprint = footprint_area_km2(det, cell_area)
     if time_index is None:
         time_index = int(np.argmax(footprint.mean(axis=1)))
 
     stations, covered = optimize_stations(
-        det[time_index], int(n_stations), method=optimizer, random_seed=random_seed)
+        det[time_index], int(n_stations), method=optimizer, random_seed=random_seed,
+        **options)
 
     # How many sources each station adds over those before it. The optimisers
     # always return exactly k stations, even once no station can add anything -
@@ -59,13 +62,16 @@ def site_results(ds, *, filtered_volume, threshold_copies, n_stations,
         gains.append(len(adds))
         running |= adds
     n_useful = sum(1 for g in gains if g > 0)
-    curve = coverage_curve(det[time_index], k_max,
-                           method=optimizer, random_seed=random_seed)
+    curve = coverage_curve(det[time_index], k_max, method=optimizer,
+                           random_seed=random_seed, optimizer_options=options)
 
     n_sources = det.shape[1]
     xs, ys = ds["x"].values, ds["y"].values
     return {
         "n_sources": n_sources,
+        "detection": {"filtered_volume_m3": float(filtered_volume),
+                      "threshold_copies": float(threshold_copies),
+                      "comparison": comparison},
         "n_times": det.shape[0],
         "time_index": time_index,
         "stations_grid": [(int(iy), int(ix)) for iy, ix in stations],

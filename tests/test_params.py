@@ -145,3 +145,24 @@ def test_particles_mode_uses_cull_rate_and_counts(site_dict, profile_dict, tmp_p
     (decay,) = params["trajectory_modifiers"]
     assert decay["class_name"] == "CullRate"
     assert "particle_property_list" not in params["particle_statistics"][0]
+
+
+# --- threads come from the machine profile ------------------------------------
+
+def test_processors_come_from_the_profile(site_dict, profile_dict, tmp_path):
+    assert "processors" not in _build(site_dict, profile_dict, tmp_path)
+    profile_dict["processors"] = 3
+    assert _build(site_dict, profile_dict, tmp_path)["processors"] == 3
+
+
+def test_the_buffer_is_given_per_chunk(site_dict, profile_dict, tmp_path):
+    params = _build(site_dict, profile_dict, tmp_path)
+    site = _site(site_dict, tmp_path)
+    assert params["particle_buffer_initial_size"] == site.particle_buffer_size
+
+
+def test_a_decay_rate_reaches_oceantracker_per_second(site_dict, profile_dict, tmp_path):
+    site_dict["model"].pop("edna_half_life_hours")
+    site_dict["model"]["decay_rate_per_hour"] = 0.36
+    decay = _build(site_dict, profile_dict, tmp_path)["trajectory_modifiers"][0]
+    assert decay["decay_rate"] == pytest.approx(1e-4)

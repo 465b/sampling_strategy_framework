@@ -54,7 +54,14 @@ output_root: /path/to/output
 # currently the mesh cache. Defaults to output_root when unset.
 # scratch: /path/to/scratch
 
-# How many chunks `edna submit` runs at once on this machine.
+# Threads one chunk's OceanTracker run uses. Unset, OceanTracker uses every
+# physical core - which, with several chunks at once, oversubscribes the machine.
+# OceanTracker scales poorly with threads, so a few threads per chunk and many
+# chunks at once is usually fastest; memory per chunk is then the limit.
+processors: 4
+
+# How many chunks `edna submit` runs at once on this machine. Multiply by
+# `processors` for the real load.
 local:
   n_parallel_jobs: 4
 

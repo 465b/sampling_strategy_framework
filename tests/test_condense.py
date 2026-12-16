@@ -111,12 +111,21 @@ def test_tow_depth_of_a_2d_statistic_is_its_near_seasurface():
     assert _tow_depth(_spec(near_seasurface=19.0)) == 19.0
 
 
-def test_tow_depth_of_a_3d_statistic_is_the_analysis_window():
-    """20 layers over 0-20 m, window layers 0..18 -> 19 m, matching the 2D form.
+def test_tow_depth_of_a_3d_statistic_is_all_its_layers_by_default():
+    spec = _spec(kind="gridded_3d", layers=20, z_min=0.0, z_max=20.0,
+                 vertical_range_measured_relative_to="surface")
+    assert _tow_depth(spec) == 20.0
+
+
+def test_tow_depth_of_a_3d_statistic_leaves_out_the_dropped_layers():
+    """20 layers over 0-20 m, the last one dropped (`analysis.drop_last_layers:
+    1`) -> layers 0..18 -> 19 m, matching a 2D statistic with a 19 m window.
     This equality is what lets a 3D run and its 2D twin be compared."""
     spec = _spec(kind="gridded_3d", layers=20, z_min=0.0, z_max=20.0,
                  vertical_range_measured_relative_to="surface")
-    assert _tow_depth(spec) == 19.0
+    assert _tow_depth(spec, drop_last_layers=1) == 19.0
+    with pytest.raises(ConfigError, match="leaves no layer"):
+        _tow_depth(spec, drop_last_layers=20)
 
 
 def test_a_2d_statistic_with_no_vertical_selection_is_a_whole_column_tow():
@@ -205,3 +214,19 @@ def test_a_chunk_from_the_other_decay_mode_is_named(tmp_path):
     p = _stats_file(tmp_path / "s.nc", np.ones((2, 1, 2, 2)))
     with pytest.raises(ConfigError, match="decay_mode"):
         _read_chunk(p, _spec_2d(), "sum_dna_copies")
+
+
+def test_a_3d_chunk_is_summed_over_the_layers_not_dropped(tmp_path):
+    """Layer k holds 10**k particles, so the sum shows exactly which were kept."""
+    import xarray as xr
+    count = np.broadcast_to(10.0 ** np.arange(4), (2, 1, 2, 2, 4)).copy()
+    dims = ("time_dim", "release_group_dim", "row_y_dim", "col_x_dim", "z_dim")
+    p = tmp_path / "s.nc"
+    xr.Dataset({"count": (dims, count),
+                "time": (("time_dim",), np.arange(2))}).to_netcdf(p)
+    spec = StatsSpec.from_dict({"name": "s", "kind": "gridded_3d", "grid_center": [0, 0],
+                                "rows": 2, "cols": 2, "span": [1, 1], "layers": 4,
+                                "z_min": 0, "z_max": 4,
+                                "vertical_range_measured_relative_to": "surface"}, 0)
+    assert np.all(_read_chunk(p, spec, "count").counts == 1111.0)
+    assert np.all(_read_chunk(p, spec, "count", drop_last_layers=1).counts == 111.0)

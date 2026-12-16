@@ -145,7 +145,7 @@ def submit_local(site: SiteConfig, profile: MachineProfile, chunks: list[int],
     would be an exit code, with the reason in a file the caller has to go and
     find."""
     if n_parallel is None:
-        n_parallel = int(profile.local.get("n_parallel_jobs", 1))
+        n_parallel = profile.n_parallel_jobs
     if n_parallel < 1:
         raise ConfigError(f"profile {profile.name!r}: local.n_parallel_jobs must be >= 1")
 
@@ -153,6 +153,11 @@ def submit_local(site: SiteConfig, profile: MachineProfile, chunks: list[int],
         for n in chunks:
             echo(" ".join(shlex.quote(c) for c in _run_command(site, profile, n)))
         return LocalResult(launched=0, failed=[])
+
+    if n_parallel > 1 and profile.processors is None:
+        echo(f"warning: profile {profile.name!r} sets no `processors`, so each of the "
+             f"{n_parallel} concurrent chunks uses OceanTracker's default of every core. "
+             f"Set `processors:` in the profile to the threads per chunk.")
 
     log_dir = root_output_dir(site, profile) / "logs"
     if not verbose:

@@ -94,15 +94,23 @@ def _cmd_info(args) -> int:
     decay = ("each copy decays (BinomialDecay)" if site.model.decay_mode == "copies"
              else "whole particles decay (CullRate)")
     print(f"duration     {site.model.duration_hours:g} h {when}, "
-          f"eDNA half-life {site.model.edna_half_life_hours:g} h, {decay}")
+          f"eDNA half-life {site.model.half_life_hours:.4g} h "
+          f"(decay rate {site.model.decay_rate * 3600:.4g} /h), {decay}")
     derived = site.model.particle_buffer_per_release_group is None
     print(f"particles    ~{site.particles_alive_at_end:,.0f} alive per source at the end of the run; "
-          f"buffer {site.particle_buffer_size:,}"
-          f"{' (derived)' if derived else ' (set in the config)'}")
+          f"buffer {site.particle_buffer_size:,} per chunk"
+          + (f" (derived) = ~{site.particles_in_buffer_at_peak:,.0f} in the buffer at "
+             f"peak, dead ones included, x {site.particle_buffer_margin:g}"
+             if derived else " (set in the config)"))
     print(f"chunks       {site.n_chunks} x {site.chunking.release_groups_per_chunk} release group(s)")
     for s in site.stats:
-        detail = (f"{s.rows}x{s.cols}" + (f"x{s.layers}" if s.layers else "")
-                  + f" @ {s.grid_center[0]:g},{s.grid_center[1]:g}")
+        try:
+            g = s.grid(site.domain)
+            dx, dy = g.cell_size_m
+            detail = (f"{g.rows}x{g.cols}" + (f"x{s.layers}" if s.layers else "")
+                      + f" @ {g.center[0]:g},{g.center[1]:g}, cells {dx:.4g} x {dy:.4g} m")
+        except ConfigError as exc:
+            detail = f"(grid unresolved: {exc})"
         # Surface the vertical selection: for a 3D statistic the reference frame,
         # for a 2D one the tow window. The window decides what fraction of the
         # water column is sampled at all, so it should never be implicit.
@@ -118,18 +126,24 @@ def _cmd_info(args) -> int:
         print(f"stats        {s.name}  {s.kind}  {detail}{mode}{chosen}")
 
     a = site.analysis
-    print(f"detection    >= {a.detection.threshold_copies:g} copies in "
+    print(f"detection    {a.detection.comparison} {a.detection.threshold_copies:g} copies in "
           f"{site.filtered_volume:g} m3 filtered "
           f"({a.detection.individuals_per_source:g} individuals x "
           f"{a.detection.sample_volume_m3:g} m3)")
+    budget = (f", population {a.optimizer.genetic.population_size} x "
+              f"{a.optimizer.genetic.n_generations} generations"
+              if a.optimizer.kind == "genetic" else "")
     print(f"stations     {a.optimizer.n_stations} via {a.optimizer.kind} "
-          f"(seed {a.optimizer.random_seed})")
+          f"(seed {a.optimizer.random_seed}{budget})")
 
     if profile is not None:
         from edna_sampling.params import root_output_dir
         from edna_sampling.pipeline import release_points_path
         cache = release_points_path(site)
         print(f"profile      {profile.name}")
+        threads = (f"{profile.processors} thread(s)" if profile.processors is not None
+                   else "OceanTracker's default threads (every core)")
+        print(f"parallelism  {threads} per chunk, {profile.n_parallel_jobs} chunk(s) at once")
         print(f"output       {root_output_dir(site, profile)}")
         print(f"points       {cache}  [{'cached' if cache.exists() else 'not generated yet'}]")
     return 0
@@ -255,6 +269,8 @@ def _cmd_figures(args) -> int:
             threshold_copies=a.detection.threshold_copies,
             n_stations=a.optimizer.n_stations, optimizer=a.optimizer.kind,
             random_seed=a.optimizer.random_seed, k_max=a.sweeps.n_stations_max,
+            comparison=a.detection.comparison,
+            optimizer_options=a.optimizer.options,
             time_index=args.time_index)
         out = Path(args.out) if args.out else source.parent / "figures"
         written = write_figures(ds, results, out)

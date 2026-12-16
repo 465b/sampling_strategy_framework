@@ -8,7 +8,9 @@ Stages are idempotent: running one twice does no extra work.
 from __future__ import annotations
 
 import glob
+import os
 import re
+import shutil
 from pathlib import Path
 from typing import Sequence
 
@@ -23,6 +25,7 @@ __all__ = [
     "hindcast_files",
     "ensure_release_points",
     "run_chunk",
+    "share_grid_file",
     "run_all",
 ]
 
@@ -168,7 +171,7 @@ def _write_figure(site: SiteConfig, profile: MachineProfile, points: np.ndarray,
 
     # centre the diagnostic on the largest stats grid, so the figure shows the
     # sources in the context of the region they are actually counted over
-    widest = max(site.stats, key=lambda s: s.span[0] * s.span[1])
+    widest = max(site.stats_grids.values(), key=lambda g: g.span[0] * g.span[1])
     out = release_points_figure_path(site, profile)
     out.parent.mkdir(parents=True, exist_ok=True)
     fig, _ = plot_release_points(
@@ -176,7 +179,7 @@ def _write_figure(site: SiteConfig, profile: MachineProfile, points: np.ndarray,
         points=points,
         depth_range=site.release_points.depth_range,
         bbox_poly_coords=np.loadtxt(site.domain, delimiter=","),
-        stats_grid_center=list(widest.grid_center),
+        stats_grid_center=list(widest.center),
         stats_grid_span=list(widest.span),
         save_path=str(out),
     )
@@ -246,7 +249,62 @@ def run_chunk(
     # and prints a banner, and nothing else in this module needs it
     from oceantracker import main as ot_main
     ot_main.run(params)
+    if not site.model.grid_file_per_chunk:
+        share_grid_file(out, echo=echo)
     return out
+
+
+GRID_FILE = "grid000.nc"
+
+
+def share_grid_file(chunk_out: Path, *, echo=print) -> Path | None:
+    """Replace a finished chunk's `grid000.nc` with a link to one shared copy.
+
+    OceanTracker writes the hindcast's grid into every run directory - 27 MB for
+    the Hauraki Gulf, so ~11 GB across a 400-chunk run, all identical. The first
+    chunk to finish moves its copy to the run directory (the chunk directory's
+    parent); every chunk then holds a relative symlink `grid000.nc ->
+    ../grid000.nc`, so OceanTracker's own output readers, which look for the grid
+    beside the chunk's caseInfo.json, keep working.
+
+    A chunk's grid is only replaced if it matches the shared one variable for
+    variable (attributes aside: each carries its creation time). One that
+    differs - a chunk run against another hindcast or OceanTracker version - is
+    kept, with a warning, since it is then the only record of that chunk's grid.
+
+    Returns the shared file, or None when the chunk keeps its own copy.
+    """
+    chunk_out = Path(chunk_out)
+    own = chunk_out / GRID_FILE
+    shared = chunk_out.parent / GRID_FILE
+    if own.is_symlink() or not own.is_file():
+        return None
+    if not shared.exists():
+        try:
+            # atomic, and fails if another chunk got there first
+            os.link(own, shared)
+        except FileExistsError:
+            pass
+        except OSError:
+            # a filesystem without hard links: copy, then rename into place
+            tmp = shared.with_name(f".{GRID_FILE}.{os.getpid()}")
+            shutil.copyfile(own, tmp)
+            os.replace(tmp, shared)
+    if not os.path.samefile(own, shared) and not _same_grid(own, shared):
+        if echo:
+            echo(f"  warning: {own} differs from the run's shared {shared.name}; "
+                 f"keeping this chunk's own copy")
+        return None
+    own.unlink()
+    own.symlink_to(Path("..") / GRID_FILE)
+    return shared
+
+
+def _same_grid(a: Path, b: Path) -> bool:
+    """Whether two grid files hold the same variables, ignoring attributes."""
+    import xarray as xr
+    with xr.open_dataset(a) as da, xr.open_dataset(b) as db:
+        return da.equals(db)
 
 
 def run_all(
@@ -342,6 +400,8 @@ def run_all(
             threshold_copies=a.detection.threshold_copies,
             n_stations=a.optimizer.n_stations, optimizer=a.optimizer.kind,
             random_seed=a.optimizer.random_seed, k_max=a.sweeps.n_stations_max,
+            comparison=a.detection.comparison,
+            optimizer_options=a.optimizer.options,
             time_index=time_index)
         written = write_figures(ds, results, out_dir)
     finally:

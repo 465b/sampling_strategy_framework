@@ -11,13 +11,13 @@ from edna_sampling.detection import (greedy, greedy_fast, mask_below_seafloor,
                                      optimize_stations, valid_cell_mask)
 
 
-# --- the paper's fast path must equal the reference -------------------------
+# --- the fast greedy must equal the reference ---------------------------------
 
 @pytest.mark.parametrize("trial", range(20))
 def test_greedy_fast_matches_the_reference_implementation(trial):
-    """The paper figures call `greedy_fast`; `StatsData.greedy_algorithm` is the
-    reference it claims to be a drop-in for. If they ever diverge, the published
-    station choices depend on which one happened to run."""
+    """`optimize_stations("greedy")` runs `greedy_fast`; `greedy` is the
+    reference it claims to be a drop-in for. If they ever diverge, the station
+    choices depend on which one happened to run."""
     rng = np.random.default_rng(trial)
     n_rel = int(rng.integers(3, 12))
     n_y, n_x = int(rng.integers(2, 7)), int(rng.integers(2, 7))

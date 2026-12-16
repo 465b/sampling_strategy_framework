@@ -21,7 +21,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass, field, asdict
+from functools import cached_property
 from pathlib import Path
 from typing import Any, ClassVar, Sequence
 
@@ -34,15 +36,32 @@ __all__ = [
     "Model",
     "Chunking",
     "StatsSpec",
+    "StatsGrid",
     "SiteConfig",
     "HindcastSource",
     "MachineProfile",
 ]
 
-# Headroom on the derived particle buffer. The expectation is accurate to a few
-# tenths of a percent, so this is slack for the Poisson scatter and for release
-# schedules that do not divide evenly into the run.
-_BUFFER_MARGIN = 1.2
+# Headroom on the derived particle buffer (`model.particle_buffer_margin`). The
+# estimate of the peak buffer occupancy is accurate to a few tenths of a percent,
+# so this is slack for the Poisson scatter and for release schedules that do not
+# divide evenly into the run.
+_BUFFER_MARGIN = 1.05
+
+# OceanTracker keeps dead particles in its buffer until they make up at least a
+# quarter of it *and* number more than `min_dead_to_remove` (100,000 by default),
+# then compacts it (ParticleGroupManager.remove_dead_particles_from_memory). So
+# the buffer has to hold the live particles plus up to a third as many dead ones.
+# A buffer sized on the live count alone is outgrown, and OceanTracker then
+# reallocates it at twice the size, holding old and new at once while it copies.
+_OT_DEAD_FRACTION_REMOVED = 0.25
+_OT_MIN_DEAD_TO_REMOVE = 100_000
+
+# Metres per degree of latitude, OceanTracker's own figure
+# (util/cord_transforms.get_degrees_per_meter). A stats grid given in metres is
+# converted to degrees with it, so that OceanTracker's cell_area for the grid
+# comes back as the cell size that was asked for.
+_M_PER_DEG_LAT = 111_000.0
 
 
 class ConfigError(ValueError):
@@ -243,24 +262,37 @@ class Source:
 
 @dataclass(frozen=True)
 class Model:
-    """OceanTracker run settings that are not about statistics."""
+    """OceanTracker run settings that are not about statistics.
+
+    How many threads a run uses is not here: it depends on the machine, not on
+    the experiment, and does not change the result, so it is the machine
+    profile's `processors`.
+    """
 
     time_step: float
     duration_hours: float
-    edna_half_life_hours: float
     critical_friction_velocity: float
+    # The eDNA decay, given as exactly one of a half-life or a rate (see
+    # `decay_rate`). Whichever is unset is None and stays out of the fingerprint.
+    edna_half_life_hours: float | None = None
+    decay_rate_per_hour: float | None = None
     # How eDNA decays (see `DECAY_MODES`). Always part of the fingerprint: the
     # two modes compute different things from the same inputs.
     decay_mode: str = "copies"
     # when the releases begin; unset means the start of the hindcast files
     start: str | None = None
     output_time_interval: float = 3600.0
-    processors: int = 20
     particle_buffer_per_release_group: int | None = None
+    # headroom on the derived particle buffer; None means _BUFFER_MARGIN
+    particle_buffer_margin: float | None = None
     time_buffer_size: int = 25
     screen_output_time_interval: float = 3600.0
     write_tracks: bool = False
     tracks_writer_skip_properties: tuple[str, ...] = ()
+    # Keep OceanTracker's grid file (grid000.nc, ~27 MB for the Hauraki Gulf) in
+    # every chunk directory. Off, a finished chunk's copy is replaced by a link to
+    # one shared copy in the run directory (see pipeline.share_grid_file).
+    grid_file_per_chunk: bool = False
     # total water depth (m) below which a node counts as dry. None leaves it to
     # OceanTracker (0.25 m). It is used where a hindcast has no wet/dry flag of
     # its own (e.g. SHYFEM), both by the model and by the release-point
@@ -292,20 +324,40 @@ class Model:
     #:     the legacy paper runs did. At copies_per_particle = 1 the two are the
     #:     same process.
     DECAY_MODES: ClassVar[tuple[str, ...]] = ("copies", "particles")
-    #: optional OceanTracker overrides that are left out of the fingerprint while
-    #: unset, so adding one does not change the identity of existing experiments
+    #: optional settings that are left out of the fingerprint while unset (None),
+    #: so adding one does not change the identity of existing experiments
     UNSET_NOT_FINGERPRINTED: ClassVar[tuple[str, ...]] = (
+        "edna_half_life_hours", "decay_rate_per_hour",
         "minimum_total_water_depth", "A_H", "A_V", "use_A_Z_profile", "RK_order")
+    #: settings that never enter the fingerprint: they change how much memory or
+    #: disk a run takes, or what it writes besides the statistics, not what it
+    #: computes
+    NOT_FINGERPRINTED: ClassVar[tuple[str, ...]] = (
+        "particle_buffer_per_release_group", "particle_buffer_margin", "time_buffer_size",
+        "screen_output_time_interval", "write_tracks", "tracks_writer_skip_properties",
+        "grid_file_per_chunk")
+    #: keys that used to be valid here, with where they went
+    RETIRED: ClassVar[dict[str, str]] = {
+        "processors": "threads per run depend on the machine rather than the experiment, "
+                      "and do not change the result, so they moved to the machine "
+                      "profile as `processors:` (beside `local.n_parallel_jobs`)",
+    }
 
     @classmethod
     def from_dict(cls, d: dict) -> "Model":
         where = "model"
-        allowed = ["time_step", "duration_hours", "edna_half_life_hours", "decay_mode", "start",
-                   "critical_friction_velocity", "output_time_interval", "processors",
-                   "particle_buffer_per_release_group", "time_buffer_size",
-                   "screen_output_time_interval", "write_tracks",
-                   "tracks_writer_skip_properties", "minimum_total_water_depth",
-                   "A_H", "A_V", "use_A_Z_profile", "RK_order"]
+        retired = [k for k in cls.RETIRED if k in d]
+        if retired:
+            detail = "; ".join(f"`{k}`: {cls.RETIRED[k]}" for k in retired)
+            raise ConfigError(f"{where}: {', '.join(map(repr, retired))} no longer "
+                              f"belong(s) in a site config. {detail}. Delete it here.")
+        allowed = ["time_step", "duration_hours", "edna_half_life_hours",
+                   "decay_rate_per_hour", "decay_mode", "start",
+                   "critical_friction_velocity", "output_time_interval",
+                   "particle_buffer_per_release_group", "particle_buffer_margin",
+                   "time_buffer_size", "screen_output_time_interval", "write_tracks",
+                   "tracks_writer_skip_properties", "grid_file_per_chunk",
+                   "minimum_total_water_depth", "A_H", "A_V", "use_A_Z_profile", "RK_order"]
         _check_unknown(d, allowed, where)
         rk = d.get("RK_order")
         if rk is not None and (isinstance(rk, bool) or rk not in cls.RK_ORDERS):
@@ -315,25 +367,40 @@ class Model:
         if decay_mode not in cls.DECAY_MODES:
             raise ConfigError(f"{where}.decay_mode: must be one of "
                               f"{', '.join(cls.DECAY_MODES)}, got {decay_mode!r}")
+        half_life, rate = d.get("edna_half_life_hours"), d.get("decay_rate_per_hour")
+        if (half_life is None) == (rate is None):
+            raise ConfigError(
+                f"{where}: set exactly one of edna_half_life_hours and decay_rate_per_hour "
+                f"(rate = ln(2) / half-life), got "
+                + ("neither" if half_life is None else "both"))
+        margin = d.get("particle_buffer_margin")
+        if margin is not None and float(margin) < 1:
+            raise ConfigError(f"{where}.particle_buffer_margin: must be >= 1, got {margin}. "
+                              "It multiplies the expected peak number of particles in "
+                              "the buffer.")
         return cls(
             time_step=_positive(_require(d, "time_step", where), f"{where}.time_step"),
             duration_hours=_positive(_require(d, "duration_hours", where), f"{where}.duration_hours"),
-            edna_half_life_hours=_positive(_require(d, "edna_half_life_hours", where),
-                                           f"{where}.edna_half_life_hours"),
+            edna_half_life_hours=(None if half_life is None else
+                                  _positive(half_life, f"{where}.edna_half_life_hours")),
+            decay_rate_per_hour=(None if rate is None else
+                                 _positive(rate, f"{where}.decay_rate_per_hour")),
             decay_mode=decay_mode,
             start=(None if d.get("start") is None
                    else _isotime(d["start"], f"{where}.start")),
             critical_friction_velocity=float(_require(d, "critical_friction_velocity", where)),
             output_time_interval=float(d.get("output_time_interval", 3600.0)),
-            processors=int(d.get("processors", 20)),
             particle_buffer_per_release_group=(
                 None if d.get("particle_buffer_per_release_group") is None
                 else _positive(d["particle_buffer_per_release_group"],
                                "model.particle_buffer_per_release_group")),
+            particle_buffer_margin=None if margin is None else float(margin),
             time_buffer_size=int(d.get("time_buffer_size", 25)),
             screen_output_time_interval=float(d.get("screen_output_time_interval", 3600.0)),
             write_tracks=bool(d.get("write_tracks", False)),
             tracks_writer_skip_properties=tuple(d.get("tracks_writer_skip_properties", ()) or ()),
+            grid_file_per_chunk=bool(_opt_bool(d.get("grid_file_per_chunk"),
+                                               f"{where}.grid_file_per_chunk")),
             minimum_total_water_depth=_opt_non_negative(
                 d.get("minimum_total_water_depth"), f"{where}.minimum_total_water_depth"),
             A_H=_opt_non_negative(d.get("A_H"), f"{where}.A_H"),
@@ -341,6 +408,18 @@ class Model:
             use_A_Z_profile=_opt_bool(d.get("use_A_Z_profile"), f"{where}.use_A_Z_profile"),
             RK_order=None if rk is None else int(rk),
         )
+
+    @property
+    def decay_rate(self) -> float:
+        """The eDNA decay rate in 1/s, from whichever of half-life or rate is set."""
+        if self.decay_rate_per_hour is not None:
+            return self.decay_rate_per_hour / 3600.0
+        return math.log(2.0) / (self.edna_half_life_hours * 3600.0)
+
+    @property
+    def half_life_hours(self) -> float:
+        """The eDNA half-life in hours, from whichever of half-life or rate is set."""
+        return math.log(2.0) / (self.decay_rate * 3600.0)
 
 
 @dataclass(frozen=True)
@@ -359,6 +438,40 @@ class Chunking:
         return cls(release_groups_per_chunk=n)
 
 
+def _looks_geographic(x_min: float, y_min: float, x_max: float, y_max: float) -> bool:
+    """Whether coordinates are lon/lat rather than metres. The same test
+    OceanTracker applies to a hindcast, in spirit: a metre grid of a real model
+    domain does not fit inside [-180, 360] x [-90, 90]."""
+    return -180.0 <= x_min and x_max <= 360.0 and -90.0 <= y_min and y_max <= 90.0
+
+
+@dataclass(frozen=True)
+class StatsGrid:
+    """The horizontal grid of one statistic, as OceanTracker is told it.
+
+    `center` and `span` are in the hindcast's own coordinates: degrees for a
+    lon/lat hindcast, metres otherwise. OceanTracker splits `span` into `cols` x
+    `rows` equal cells around `center`.
+    """
+
+    center: tuple[float, float]
+    rows: int
+    cols: int
+    span: tuple[float, float]
+    geographic: bool
+
+    @property
+    def cell_size_m(self) -> tuple[float, float]:
+        """Cell width and height in metres, at the grid's centre latitude for a
+        lon/lat grid (OceanTracker's own conversion, so this is what its
+        `cell_area` reports there)."""
+        dx, dy = self.span[0] / self.cols, self.span[1] / self.rows
+        if not self.geographic:
+            return dx, dy
+        return (dx * _M_PER_DEG_LAT * math.cos(math.radians(self.center[1])),
+                dy * _M_PER_DEG_LAT)
+
+
 @dataclass(frozen=True)
 class StatsSpec:
     """One gridded-statistics product.
@@ -368,16 +481,29 @@ class StatsSpec:
     `z_min`/`z_max`) are only accepted for 2D, which is how a 2D stat expresses
     a tow window - see docs/2d-stats-assessment.md.
 
+    The horizontal grid is given one of two ways:
+
+    * in the hindcast's own units (degrees for a lon/lat hindcast):
+      `grid_center`, `rows`, `cols` and `span`;
+    * in metres: `cell_size_m` square cells covering `extent` (the site's
+      domain polygon, or an explicit [x_min, y_min, x_max, y_max]) widened by
+      `extent_buffer_m` on every side. See `grid`.
+
+    The fields of the form not used are None, and stay out of the fingerprint.
+
     `extra` is an escape hatch passed straight through to OceanTracker for
     parameters this schema does not model.
     """
 
     name: str
     kind: str
-    grid_center: tuple[float, float]
-    rows: int
-    cols: int
-    span: tuple[float, float]
+    grid_center: tuple[float, float] | None = None
+    rows: int | None = None
+    cols: int | None = None
+    span: tuple[float, float] | None = None
+    cell_size_m: float | None = None
+    extent: str | tuple[float, float, float, float] | None = None
+    extent_buffer_m: float | None = None
     start: str | None = None
     end: str | None = None
     status_list: tuple[str, ...] = ("moving",)
@@ -398,11 +524,16 @@ class StatsSpec:
 
     KINDS = ("gridded_2d", "gridded_3d")
     VERTICAL_MODES = ("geoid", "surface", "bottom")
+    NATIVE_GRID_KEYS: ClassVar[tuple[str, ...]] = ("grid_center", "rows", "cols", "span")
+    METRIC_GRID_KEYS: ClassVar[tuple[str, ...]] = ("cell_size_m", "extent", "extent_buffer_m")
+    #: dropped from the fingerprint while None: whichever grid form is not used
+    UNSET_NOT_FINGERPRINTED: ClassVar[tuple[str, ...]] = NATIVE_GRID_KEYS + METRIC_GRID_KEYS
 
     @classmethod
     def from_dict(cls, d: dict, index: int) -> "StatsSpec":
         where = f"stats[{index}]"
-        allowed = ["name", "kind", "grid_center", "rows", "cols", "span", "start", "end",
+        allowed = ["name", "kind", *cls.NATIVE_GRID_KEYS, *cls.METRIC_GRID_KEYS,
+                   "start", "end",
                    "status_list", "water_depth_min", "water_depth_max", "write_connectivity",
                    "release_group_centered_grids", "layers", "z_min", "z_max",
                    "vertical_range_measured_relative_to", "near_seasurface", "near_seabed",
@@ -413,6 +544,7 @@ class StatsSpec:
         kind = str(_require(d, "kind", where))
         if kind not in cls.KINDS:
             raise ConfigError(f"{where}.kind: must be one of {', '.join(cls.KINDS)}, got {kind!r}")
+        grid = cls._grid_from_dict(d, where)
 
         three_d_only = ["layers", "z_min", "z_max", "vertical_range_measured_relative_to"]
         two_d_only = ["near_seasurface", "near_seabed", "z_range"]
@@ -464,10 +596,7 @@ class StatsSpec:
         return cls(
             name=name,
             kind=kind,
-            grid_center=_pair(_require(d, "grid_center", where), f"{where}.grid_center"),
-            rows=int(_require(d, "rows", where)),
-            cols=int(_require(d, "cols", where)),
-            span=_pair(_require(d, "span", where), f"{where}.span"),
+            **grid,
             start=d.get("start"),
             end=d.get("end"),
             status_list=tuple(d.get("status_list", ("moving",))),
@@ -484,6 +613,103 @@ class StatsSpec:
             z_range=None if zr is None else _pair(zr, f"{where}.z_range"),
             extra=dict(d.get("extra", {}) or {}),
         )
+
+    @classmethod
+    def _grid_from_dict(cls, d: dict, where: str) -> dict:
+        """The grid fields of either form, validated; the other form's are None."""
+        native = [k for k in cls.NATIVE_GRID_KEYS if d.get(k) is not None]
+        metric = [k for k in cls.METRIC_GRID_KEYS if d.get(k) is not None]
+        if native and metric:
+            raise ConfigError(
+                f"{where}: give the grid either as grid_center/rows/cols/span (in the "
+                f"hindcast's units) or as cell_size_m with an extent (in metres), not "
+                f"both. Got {', '.join(native + metric)}.")
+        if metric:
+            if "cell_size_m" not in metric:
+                raise ConfigError(f"{where}: extent / extent_buffer_m need cell_size_m.")
+            extent = d.get("extent", "domain")
+            if isinstance(extent, (list, tuple)):
+                if len(extent) != 4:
+                    raise ConfigError(
+                        f"{where}.extent: expected 'domain' or [x_min, y_min, x_max, y_max], "
+                        f"got {extent!r}")
+                extent = tuple(float(v) for v in extent)
+                if extent[0] >= extent[2] or extent[1] >= extent[3]:
+                    raise ConfigError(
+                        f"{where}.extent: need x_min < x_max and y_min < y_max, got "
+                        f"{list(extent)}")
+            elif extent != "domain":
+                raise ConfigError(
+                    f"{where}.extent: expected 'domain' (the site's polygon) or "
+                    f"[x_min, y_min, x_max, y_max], got {extent!r}")
+            buffer = float(d.get("extent_buffer_m", 0.0))
+            if buffer < 0:
+                raise ConfigError(f"{where}.extent_buffer_m: must be >= 0, got {buffer}")
+            return {"cell_size_m": _positive(d["cell_size_m"], f"{where}.cell_size_m"),
+                    "extent": extent, "extent_buffer_m": buffer}
+        for k in cls.NATIVE_GRID_KEYS:
+            if k not in native:
+                raise ConfigError(
+                    f"{where}: missing {k!r}. Give the grid as grid_center, rows, cols and "
+                    f"span, or as cell_size_m (metres) with an optional extent.")
+        rows, cols = int(d["rows"]), int(d["cols"])
+        if rows < 1 or cols < 1:
+            raise ConfigError(f"{where}: rows and cols must be >= 1, got {rows} x {cols}")
+        return {"grid_center": _pair(d["grid_center"], f"{where}.grid_center"),
+                "rows": rows, "cols": cols, "span": _pair(d["span"], f"{where}.span")}
+
+    def grid(self, domain: Path | None = None) -> StatsGrid:
+        """The horizontal grid OceanTracker is given for this statistic.
+
+        A grid in the hindcast's units is returned as configured. A metric one is
+        laid over the extent's bounding box widened by `extent_buffer_m`, rounded
+        up to whole cells, and centred on the box. For a lon/lat hindcast the
+        cell size is converted to degrees the way OceanTracker converts back
+        (111 km per degree of latitude, times cos(latitude) for longitude, taken
+        at the grid's centre), so OceanTracker's `cell_area` is `cell_size_m`^2
+        at the centre row. Over a few km of latitude it varies by well under 1 %.
+
+        `domain` is the site's polygon file, needed for `extent: domain`.
+        """
+        if self.cell_size_m is None:
+            c = self.grid_center
+            return StatsGrid(center=c, rows=self.rows, cols=self.cols, span=self.span,
+                             geographic=_looks_geographic(c[0], c[1], c[0], c[1]))
+
+        if self.extent == "domain":
+            import numpy as np
+            if domain is None or not Path(domain).is_file():
+                raise ConfigError(
+                    f"statistic {self.name!r}: extent 'domain' needs the site's polygon, "
+                    f"which was not found: {domain}")
+            poly = np.loadtxt(domain, delimiter=",", ndmin=2)
+            x_min, y_min = poly[:, 0].min(), poly[:, 1].min()
+            x_max, y_max = poly[:, 0].max(), poly[:, 1].max()
+        else:
+            x_min, y_min, x_max, y_max = self.extent
+        geographic = _looks_geographic(x_min, y_min, x_max, y_max)
+        center = (float(x_min + x_max) / 2.0, float(y_min + y_max) / 2.0)
+        if geographic:
+            m_per_x = _M_PER_DEG_LAT * math.cos(math.radians(center[1]))
+            m_per_y = _M_PER_DEG_LAT
+        else:
+            m_per_x = m_per_y = 1.0
+        buffer, cell = self.extent_buffer_m, self.cell_size_m
+        # whole cells, rounding up; the tolerance stops an exact fit gaining a cell
+        cols = max(1, math.ceil(((x_max - x_min) * m_per_x + 2 * buffer) / cell - 1e-9))
+        rows = max(1, math.ceil(((y_max - y_min) * m_per_y + 2 * buffer) / cell - 1e-9))
+        return StatsGrid(center=center, rows=rows, cols=cols,
+                         span=(cols * cell / m_per_x, rows * cell / m_per_y),
+                         geographic=geographic)
+
+
+def _drop_unfingerprinted(section: dict, cls) -> None:
+    """Remove from one section of `asdict(site)` what the fingerprint ignores."""
+    for key in getattr(cls, "NOT_FINGERPRINTED", ()):
+        section.pop(key, None)
+    for key in getattr(cls, "UNSET_NOT_FINGERPRINTED", ()):
+        if section.get(key) is None:
+            section.pop(key, None)
 
 
 def _opt_float(v: Any) -> float | None:
@@ -512,7 +738,11 @@ class Detection:
     A sample detects a source when the eDNA concentration at the sampling cell,
     multiplied by the volume actually filtered, reaches `threshold_copies`:
 
-        concentration [copies/m^3] * filtered_volume [m^3] >= threshold_copies
+        concentration [copies/m^3] * filtered_volume [m^3]  >=  threshold_copies
+
+    `comparison` is ">=" (reaching the threshold is a detection) or ">" (it has
+    to be exceeded). The two differ only where a cell holds exactly the threshold,
+    which happens when the model resolves few copies per cell.
 
     `filtered_volume` is `individuals_per_source * sample_volume_m3`: the
     modelled concentration is for one individual, and scales linearly with the
@@ -521,21 +751,55 @@ class Detection:
 
     threshold_copies: float = 10.0
     sample_volume_m3: float = 1.0
-    individuals_per_source: float = 100.0
+    individuals_per_source: float = 1.0
+    comparison: str = ">="
+
+    COMPARISONS: ClassVar[tuple[str, ...]] = (">=", ">")
 
     @classmethod
     def from_dict(cls, d: dict) -> "Detection":
         where = "analysis.detection"
-        allowed = ["threshold_copies", "sample_volume_m3", "individuals_per_source"]
+        allowed = ["threshold_copies", "sample_volume_m3", "individuals_per_source",
+                   "comparison"]
         _check_unknown(d, allowed, where)
+        comparison = d.get("comparison", ">=")
+        if comparison not in cls.COMPARISONS:
+            raise ConfigError(
+                f"{where}.comparison: must be \">=\" or \">\" (quoted - unquoted, YAML "
+                f"reads a leading > as the start of a block of text), got {comparison!r}")
         return cls(
             threshold_copies=_positive(d.get("threshold_copies", 10.0),
                                        f"{where}.threshold_copies"),
             sample_volume_m3=_positive(d.get("sample_volume_m3", 1.0),
                                        f"{where}.sample_volume_m3"),
-            individuals_per_source=_positive(d.get("individuals_per_source", 100.0),
+            individuals_per_source=_positive(d.get("individuals_per_source", 1.0),
                                              f"{where}.individuals_per_source"),
+            comparison=comparison,
         )
+
+
+@dataclass(frozen=True)
+class Genetic:
+    """Search budget of the genetic-algorithm optimiser (`kind: genetic`).
+
+    Roughly `population_size * n_generations` coverage evaluations per
+    optimisation, and the coverage curve runs one optimisation per station count.
+    """
+
+    population_size: int = 200
+    n_generations: int = 400
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Genetic":
+        where = "analysis.optimizer.genetic"
+        _check_unknown(d, ["population_size", "n_generations"], where)
+        pop = int(d.get("population_size", 200))
+        gens = int(d.get("n_generations", 400))
+        if pop < 2:
+            raise ConfigError(f"{where}.population_size: must be at least 2, got {pop}")
+        if gens < 1:
+            raise ConfigError(f"{where}.n_generations: must be at least 1, got {gens}")
+        return cls(population_size=pop, n_generations=gens)
 
 
 @dataclass(frozen=True)
@@ -545,13 +809,14 @@ class Optimizer:
     kind: str = "greedy"
     n_stations: int = 3
     random_seed: int = 0
+    genetic: Genetic = field(default_factory=Genetic)
 
     KINDS = ("greedy", "greedy_reference", "simulated_annealing", "genetic")
 
     @classmethod
     def from_dict(cls, d: dict) -> "Optimizer":
         where = "analysis.optimizer"
-        _check_unknown(d, ["kind", "n_stations", "random_seed"], where)
+        _check_unknown(d, ["kind", "n_stations", "random_seed", "genetic"], where)
         kind = str(d.get("kind", "greedy"))
         if kind not in cls.KINDS:
             raise ConfigError(
@@ -559,7 +824,17 @@ class Optimizer:
         n = int(d.get("n_stations", 3))
         if n < 1:
             raise ConfigError(f"{where}.n_stations: must be at least 1, got {n}")
-        return cls(kind=kind, n_stations=n, random_seed=int(d.get("random_seed", 0)))
+        return cls(kind=kind, n_stations=n, random_seed=int(d.get("random_seed", 0)),
+                   genetic=Genetic.from_dict(d.get("genetic", {}) or {}))
+
+    @property
+    def options(self) -> dict:
+        """Keyword arguments for `detection.optimize_stations` beyond the method
+        and seed: the search budget, for the optimisers that have one."""
+        if self.kind == "genetic":
+            return {"population_size": self.genetic.population_size,
+                    "n_generations": self.genetic.n_generations}
+        return {}
 
 
 @dataclass(frozen=True)
@@ -607,15 +882,21 @@ class Sweeps:
 
 @dataclass(frozen=True)
 class Analysis:
-    """How a run's output is turned into figures.
+    """How a run's output is condensed and turned into figures.
 
-    Every field has a default, so `analysis:` is optional and the defaults are the
-    values the paper used. It is deliberately **excluded from the fingerprint**:
-    these parameters do not change what the model computes, so re-deciding a
-    detection threshold must not invalidate a finished 400-chunk run.
+    Every field has a default, so `analysis:` is optional. It is deliberately
+    **excluded from the fingerprint**: these parameters do not change what the
+    model computes, so re-deciding a detection threshold must not invalidate a
+    finished 400-chunk run.
+
+    `drop_last_layers` leaves the highest-index layers of a `gridded_3d`
+    statistic out of the tow window when condensing - with the layers measured
+    from the surface, the deepest ones, where a layer straddling the bed holds
+    part water and part seabed. 0 (the default) keeps every layer.
     """
 
     statistic: str | None = None
+    drop_last_layers: int = 0
     detection: Detection = field(default_factory=Detection)
     optimizer: Optimizer = field(default_factory=Optimizer)
     sweeps: Sweeps = field(default_factory=Sweeps)
@@ -623,10 +904,16 @@ class Analysis:
     @classmethod
     def from_dict(cls, d: dict) -> "Analysis":
         where = "analysis"
-        _check_unknown(d, ["statistic", "detection", "optimizer", "sweeps"], where)
+        _check_unknown(d, ["statistic", "drop_last_layers", "detection", "optimizer",
+                           "sweeps"], where)
         statistic = d.get("statistic")
+        drop = d.get("drop_last_layers", 0)
+        if isinstance(drop, bool) or not isinstance(drop, int) or drop < 0:
+            raise ConfigError(f"{where}.drop_last_layers: must be a whole number >= 0, "
+                              f"got {drop!r}")
         return cls(
             statistic=None if statistic is None else str(statistic),
+            drop_last_layers=drop,
             detection=Detection.from_dict(d.get("detection", {}) or {}),
             optimizer=Optimizer.from_dict(d.get("optimizer", {}) or {}),
             sweeps=Sweeps.from_dict(d.get("sweeps", {}) or {}),
@@ -665,8 +952,9 @@ class SiteConfig:
     def particles_alive_at_end(self) -> float:
         """Expected particles alive per release group when the run finishes.
 
-        With `decay_mode: particles` each particle dies at rate
-        `alpha = ln(2) / half_life`, so a release group's particle count obeys
+        With `decay_mode: particles` each particle dies at rate `alpha`
+        (`model.decay_rate`, ln(2) / half-life), so a release group's particle
+        count obeys
 
             dN/dt = R - alpha*N     ->     N(t) = (R/alpha) * (1 - exp(-alpha*t))
 
@@ -686,15 +974,10 @@ class SiteConfig:
         C = 1000 the median particle lives ~7.3 e-folding times), so far more
         particles are alive than in `particles` mode.
         """
-        import math
-
         per_release = self.source.particles_per_release(self.model.time_step)
         dt = self.model.time_step
         duration = self.model.duration_hours * 3600.0
-        half_life = self.model.edna_half_life_hours * 3600.0
-        if half_life <= 0:
-            raise ConfigError("model.edna_half_life_hours must be positive")
-        alpha = math.log(2.0) / half_life
+        alpha = self.model.decay_rate
 
         if self.model.decay_mode == "particles":
             rate = per_release / dt                                # particles / s
@@ -709,28 +992,62 @@ class SiteConfig:
         return float(per_release * alive.sum())
 
     @property
+    def particles_in_buffer_at_peak(self) -> float:
+        """Expected peak number of particles in OceanTracker's buffer, per chunk.
+
+        More than are alive: OceanTracker leaves dead particles in the buffer
+        until they are at least a quarter of it and more than
+        `min_dead_to_remove` (100,000), then compacts it. With N alive that peaks
+        at max(N / 0.75, N + 100,000), plus about two pulses because the dead
+        count it acts on is a step old. Checked against a real run: the 48 h v03
+        cape_rodney chunk (100 copies per particle, `particles` mode, 860,868
+        alive at the end) held at most 1,155,376 particles; this predicts
+        1,156,199.
+        """
+        groups = self.chunking.release_groups_per_chunk
+        alive = self.particles_alive_at_end * groups
+        pulse = self.source.particles_per_release(self.model.time_step) * groups
+        return (max(alive / (1.0 - _OT_DEAD_FRACTION_REMOVED),
+                    alive + _OT_MIN_DEAD_TO_REMOVE)
+                + 2 * pulse)
+
+    @property
+    def particle_buffer_margin(self) -> float:
+        m = self.model.particle_buffer_margin
+        return _BUFFER_MARGIN if m is None else m
+
+    @property
     def particle_buffer_size(self) -> int:
-        """Particles to allocate per release group.
+        """Particles to allocate for one chunk (OceanTracker's
+        `particle_buffer_initial_size`).
 
-        `model.particle_buffer_per_release_group` when set, otherwise derived from
-        `particles_alive_at_end` with a margin.
+        `model.particle_buffer_per_release_group` times the release groups per
+        chunk when set; otherwise `particles_in_buffer_at_peak` times
+        `model.particle_buffer_margin` (default 1.05).
 
-        Deriving it matters because OceanTracker's own forecast ignores decay - it
-        sizes the buffer from the *cumulative number released*
-        (`forecasted_number_alive = cumulative_number_released`), which for these
-        configurations is about 5.6x the number ever simultaneously alive. It then
-        takes `min(forecast, this setting)`, so a smaller honest value binds.
+        Deriving it matters both ways. OceanTracker's own forecast ignores decay:
+        it sizes the buffer from the *cumulative number released*, which for
+        these configurations is about 5.6x the number ever simultaneously alive,
+        then takes `min(forecast, this setting)`, so a smaller honest value binds.
+        Too small is expensive too: a full buffer is reallocated at the next
+        multiple of this size, i.e. doubled, while the old one is still held, so
+        memory briefly reaches 3x this value and stays at 2x. Sizing on the live
+        count alone did exactly that, because of the dead particles OceanTracker
+        keeps (see `particles_in_buffer_at_peak`).
 
         The margin covers the Poisson scatter about the expectation (sd is
-        sqrt(N), i.e. ~0.3% here) with room to spare. Undersizing is recoverable
-        in any case: the buffer grows in multiples of this value rather than
-        overflowing.
+        sqrt(N), i.e. ~0.1% here) with room to spare.
         """
-        import math
-
         if self.model.particle_buffer_per_release_group is not None:
-            return int(self.model.particle_buffer_per_release_group)
-        return int(math.ceil(self.particles_alive_at_end * _BUFFER_MARGIN))
+            return int(self.model.particle_buffer_per_release_group
+                       * self.chunking.release_groups_per_chunk)
+        return int(math.ceil(self.particles_in_buffer_at_peak * self.particle_buffer_margin))
+
+    @cached_property
+    def stats_grids(self) -> dict[str, StatsGrid]:
+        """Each statistic's horizontal grid, by statistic name (see
+        `StatsSpec.grid`). Reads the domain polygon if a grid is laid over it."""
+        return {s.name: s.grid(self.domain) for s in self.stats}
 
     @property
     def filtered_volume(self) -> float:
@@ -859,14 +1176,18 @@ class SiteConfig:
         Also excludes `analysis`: those parameters describe how finished output is
         turned into figures, not what the model computes. Including them would
         mean re-deciding a detection threshold invalidates a 400-chunk run and
-        trips the mid-run drift check in manifest.py for no reason.
+        trips the mid-run drift check in manifest.py for no reason. For the same
+        reason a section's `NOT_FINGERPRINTED` settings (memory and disk use) are
+        left out, and its `UNSET_NOT_FINGERPRINTED` ones while they are unset, so
+        that adding an optional setting does not change the fingerprint of every
+        existing experiment.
         """
         payload = asdict(self)
         payload.pop("source_path", None)
         payload.pop("analysis", None)
-        for key in Model.UNSET_NOT_FINGERPRINTED:
-            if payload["model"].get(key) is None:
-                payload["model"].pop(key, None)
+        _drop_unfingerprinted(payload["model"], Model)
+        for spec in payload["stats"]:
+            _drop_unfingerprinted(spec, StatsSpec)
         # the polygon is an absolute path once resolved; only its name is portable
         payload["domain"] = Path(payload["domain"]).name
         blob = json.dumps(payload, sort_keys=True, default=str)
@@ -952,17 +1273,24 @@ def _relative_to(p: Path, base: Path | None) -> Path:
 
 @dataclass(frozen=True)
 class MachineProfile:
-    """Where things live on one machine, and how jobs are launched there."""
+    """Where things live on one machine, and how jobs are launched there.
+
+    Parallelism is two numbers, both here because both depend on the machine
+    and neither changes a result: `processors`, the threads one chunk's
+    OceanTracker run uses (unset: OceanTracker's default, every physical core),
+    and `local.n_parallel_jobs`, how many chunks `edna submit` runs at once.
+    """
 
     name: str
     hindcasts: dict[str, HindcastSource]
     output_root: Path
     scratch: Path | None = None
+    processors: int | None = None
     local: dict = field(default_factory=dict)
     python: str | None = None
     source_path: Path | None = None
 
-    KEYS = ["hindcasts", "output_root", "scratch", "local", "python"]
+    KEYS = ["hindcasts", "output_root", "scratch", "processors", "local", "python"]
     LOCAL_KEYS = ["n_parallel_jobs"]
     RETIRED = {
         "scheduler": "there is only one way to launch chunks now: `edna submit` runs them "
@@ -1004,6 +1332,17 @@ class MachineProfile:
         # `n_parallel_job:` is silently ignored and the run is serial
         _check_unknown(local, cls.LOCAL_KEYS, f"{where}.local")
 
+        n_jobs = local.get("n_parallel_jobs")
+        if n_jobs is not None and (isinstance(n_jobs, bool) or not isinstance(n_jobs, int)
+                                   or n_jobs < 1):
+            raise ConfigError(f"{where}.local.n_parallel_jobs: must be a whole number >= 1, "
+                              f"got {n_jobs!r}")
+        processors = raw.get("processors")
+        if processors is not None and (isinstance(processors, bool)
+                                       or not isinstance(processors, int) or processors < 1):
+            raise ConfigError(f"{where}.processors: must be a whole number >= 1 (threads per "
+                              f"chunk), or unset for OceanTracker's default; got {processors!r}")
+
         scratch = raw.get("scratch")
         return cls(
             name=path.stem,
@@ -1011,6 +1350,7 @@ class MachineProfile:
                        for k, v in hindcasts.items()},
             output_root=_machine_path(_require(raw, "output_root", where)),
             scratch=None if scratch is None else _machine_path(scratch),
+            processors=processors,
             local=local,
             python=None if raw.get("python") is None else str(raw["python"]),
             source_path=path,
@@ -1025,6 +1365,11 @@ class MachineProfile:
                 f"Add it under `hindcasts:` in the profile."
             )
         return self.hindcasts[name]
+
+    @property
+    def n_parallel_jobs(self) -> int:
+        """How many chunks `edna submit` runs at once (default 1)."""
+        return int(self.local.get("n_parallel_jobs", 1))
 
     @property
     def intermediate_root(self) -> Path:

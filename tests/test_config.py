@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import numpy as np
 import pytest
 import yaml
 
@@ -282,15 +283,45 @@ def test_validate_inputs_passes_when_present(site_dict, tmp_path):
 
 # --- the analysis block -----------------------------------------------------
 
-def test_analysis_defaults_are_the_published_values(site_dict, tmp_path):
-    """The defaults are what 2026_07_22_paper_figures.ipynb used, so omitting the
-    block reproduces the paper rather than something arbitrary."""
+def test_analysis_defaults(site_dict, tmp_path):
+    """Generic defaults: one individual per source, reaching the threshold is a
+    detection, every layer of a 3D statistic is analysed. A study that differs
+    says so in its own config."""
     cfg = _load(site_dict, tmp_path)
     d = cfg.analysis.detection
-    assert (d.threshold_copies, d.sample_volume_m3, d.individuals_per_source) == (10.0, 1.0, 100.0)
+    assert (d.threshold_copies, d.sample_volume_m3, d.individuals_per_source) == (10.0, 1.0, 1.0)
+    assert d.comparison == ">="
+    assert cfg.analysis.drop_last_layers == 0
     assert cfg.analysis.optimizer.kind == "greedy"
     assert cfg.analysis.optimizer.n_stations == 3
+    assert cfg.analysis.optimizer.options == {}
     assert cfg.analysis.sweeps.coverage_levels == (0.125, 0.25, 0.5, 0.75)
+
+
+def test_analysis_options_are_read(site_dict, tmp_path):
+    site_dict["analysis"] = {
+        "drop_last_layers": 1,
+        "detection": {"comparison": ">"},
+        "optimizer": {"kind": "genetic", "genetic": {"population_size": 50,
+                                                     "n_generations": 7}}}
+    a = _load(site_dict, tmp_path).analysis
+    assert a.drop_last_layers == 1
+    assert a.detection.comparison == ">"
+    assert a.optimizer.options == {"population_size": 50, "n_generations": 7}
+
+
+def test_the_genetic_budget_defaults_to_200_by_400(site_dict, tmp_path):
+    site_dict["analysis"] = {"optimizer": {"kind": "genetic"}}
+    assert _load(site_dict, tmp_path).analysis.optimizer.options == {
+        "population_size": 200, "n_generations": 400}
+
+
+def test_an_unquoted_comparison_is_explained(site_dict, tmp_path):
+    """`comparison: >=` unquoted is not a string to YAML; a YAML error is what
+    the user sees, so the parser's own message for a wrong value says to quote."""
+    site_dict["analysis"] = {"detection": {"comparison": "=>"}}
+    with pytest.raises(ConfigError, match="quoted"):
+        _load(site_dict, tmp_path)
 
 
 @pytest.mark.parametrize("mode", ["copies", "particles"])
@@ -346,6 +377,11 @@ def test_unknown_statistic_lists_the_known_ones(site_dict, tmp_path):
     ({"sweeps": {"volume_exponents_m3": [-3, 2]}}, "start, stop, step"),
     ({"sweeps": {"volume_exponents_m3": [2, -3, 0.25]}}, "stop > start"),
     ({"detection": {"threshhold_copies": 10}}, "unknown"),
+    ({"drop_last_layers": -1}, "drop_last_layers"),
+    ({"drop_last_layers": 1.5}, "drop_last_layers"),
+    ({"optimizer": {"genetic": {"population_size": 1}}}, "population_size"),
+    ({"optimizer": {"genetic": {"n_generations": 0}}}, "n_generations"),
+    ({"optimizer": {"genetic": {"generations": 10}}}, "unknown"),
 ])
 def test_analysis_rejects_bad_input(site_dict, tmp_path, block, match):
     site_dict["analysis"] = block
@@ -367,7 +403,7 @@ def test_particles_alive_reproduces_a_real_run(site_dict, tmp_path):
 
 
 def test_a_long_run_approaches_the_equilibrium(site_dict, tmp_path):
-    """N -> R/alpha as t -> inf, which is the paper's equilibrium result."""
+    """N -> R/alpha as t -> inf, the equilibrium of release against decay."""
     import math
     site_dict["source"].update(shedding_rate_per_hour=1.0e7, copies_per_particle=1000)
     site_dict["model"].update(time_step=120, duration_hours=1000, edna_half_life_hours=6,
@@ -389,17 +425,61 @@ def test_a_shorter_half_life_needs_a_smaller_buffer(site_dict, tmp_path):
 
 
 def test_the_buffer_is_derived_when_not_given(site_dict, tmp_path):
+    """Per chunk: the fixture has two release groups per chunk."""
     site_dict["model"].pop("particle_buffer_per_release_group", None)
     cfg = _load(site_dict, tmp_path)
     assert cfg.model.particle_buffer_per_release_group is None
-    assert cfg.particle_buffer_size >= cfg.particles_alive_at_end
+    alive_per_chunk = 2 * cfg.particles_alive_at_end
+    assert cfg.particle_buffer_size >= cfg.particles_in_buffer_at_peak > alive_per_chunk
     # ...and not wildly more: this is the over-allocation the default replaces
-    assert cfg.particle_buffer_size < 2 * cfg.particles_alive_at_end
+    assert cfg.particle_buffer_size < 1.5 * alive_per_chunk
+
+
+def test_the_buffer_holds_the_dead_particles_oceantracker_keeps(site_dict, tmp_path):
+    """The 48 h v03 cape_rodney chunk (1e7 copies/h at 100 copies per particle,
+    CullRate, 6 h half-life) ended with 860,868 alive but held up to 1,155,376
+    particles, because OceanTracker removes the dead only once they are a quarter
+    of the buffer. Its buffer, sized at 1.2x the live count (1,034,580), was
+    outgrown and doubled to 2,069,160. The derived size must hold the peak, with
+    only the margin to spare."""
+    site_dict["source"].update(shedding_rate_per_hour=1.0e7, copies_per_particle=100)
+    site_dict["model"].update(time_step=120, duration_hours=48, edna_half_life_hours=6,
+                              decay_mode="particles")
+    site_dict["chunking"]["release_groups_per_chunk"] = 1
+    cfg = _load(site_dict, tmp_path)
+    assert cfg.particles_alive_at_end == pytest.approx(860_868, rel=0.005)
+    assert cfg.particles_in_buffer_at_peak == pytest.approx(1_155_376, rel=0.005)
+    assert 1_155_376 < cfg.particle_buffer_size < 1.1 * 1_155_376
+
+
+def test_a_small_run_keeps_up_to_min_dead_to_remove_dead_particles(site_dict, tmp_path):
+    """Below 300,000 alive, OceanTracker's floor of 100,000 dead binds rather
+    than the quarter of the buffer."""
+    site_dict["source"].update(shedding_rate_per_hour=1.0e6, copies_per_particle=1000)
+    site_dict["model"]["decay_mode"] = "particles"
+    site_dict["chunking"]["release_groups_per_chunk"] = 1
+    cfg = _load(site_dict, tmp_path)
+    pulse = cfg.source.particles_per_release(cfg.model.time_step)
+    assert cfg.particles_in_buffer_at_peak == pytest.approx(
+        cfg.particles_alive_at_end + 100_000 + 2 * pulse)
+
+
+def test_the_buffer_margin_is_configurable_and_not_fingerprinted(site_dict, tmp_path):
+    default = _load(site_dict, tmp_path)
+    site_dict["model"]["particle_buffer_margin"] = 1.5
+    wider = _load(site_dict, tmp_path)
+    assert wider.particle_buffer_size == pytest.approx(
+        default.particle_buffer_size / 1.05 * 1.5, rel=1e-5)
+    assert wider.fingerprint() == default.fingerprint()
+    site_dict["model"]["particle_buffer_margin"] = 0.9
+    with pytest.raises(ConfigError, match="particle_buffer_margin"):
+        _load(site_dict, tmp_path)
 
 
 def test_an_explicit_buffer_still_wins(site_dict, tmp_path):
+    """Given per release group, so a chunk of two groups gets twice it."""
     site_dict["model"]["particle_buffer_per_release_group"] = 12_345
-    assert _load(site_dict, tmp_path).particle_buffer_size == 12_345
+    assert _load(site_dict, tmp_path).particle_buffer_size == 2 * 12_345
 
 
 def test_a_nonsense_explicit_buffer_is_rejected(site_dict, tmp_path):
@@ -575,3 +655,176 @@ def test_copies_mode_buffer_reproduces_a_real_run(site_dict, tmp_path):
     cfg = _load(site_dict, tmp_path)
     assert cfg.particles_alive_at_end == pytest.approx(260_073, rel=0.01)
     assert cfg.particle_buffer_size >= 260_073
+
+
+# --- parallelism belongs to the machine ----------------------------------------
+
+def test_processors_in_a_site_config_points_to_the_profile(site_dict, tmp_path):
+    site_dict["model"]["processors"] = 4
+    with pytest.raises(ConfigError, match="moved to the machine profile"):
+        _load(site_dict, tmp_path)
+
+
+def test_profile_processors_and_parallel_jobs(profile_dict, tmp_path):
+    p = tmp_path / "prof.yaml"
+    p.write_text(yaml.safe_dump(profile_dict))
+    prof = MachineProfile.load(p)
+    assert prof.processors is None and prof.n_parallel_jobs == 2
+    profile_dict["processors"] = 3
+    p.write_text(yaml.safe_dump(profile_dict))
+    assert MachineProfile.load(p).processors == 3
+
+
+@pytest.mark.parametrize("key, value", [
+    ("processors", 0), ("processors", 2.5), ("processors", True),
+    ("n_parallel_jobs", 0), ("n_parallel_jobs", "4"),
+])
+def test_profile_parallelism_is_validated(profile_dict, tmp_path, key, value):
+    if key == "processors":
+        profile_dict[key] = value
+    else:
+        profile_dict["local"][key] = value
+    p = tmp_path / "prof.yaml"
+    p.write_text(yaml.safe_dump(profile_dict))
+    with pytest.raises(ConfigError, match=key):
+        MachineProfile.load(p)
+
+
+# --- the fingerprint ignores what does not change the result -----------------
+
+def test_the_fixture_fingerprint_is_pinned(site_dict, tmp_path):
+    """Pinned, so that a change to what the fingerprint covers is deliberate.
+    New optional settings must leave it alone while they are at their defaults;
+    if this fails, either that rule was broken or the change is intended - then
+    update the value and say so, since every existing run's manifest check trips."""
+    assert _load(site_dict, tmp_path).fingerprint() == "9b2339e8720a"
+
+
+def test_new_settings_at_their_defaults_leave_the_fingerprint_alone(site_dict, tmp_path):
+    before = _load(site_dict, tmp_path).fingerprint()
+    site_dict["model"].update(particle_buffer_margin=1.05, grid_file_per_chunk=False,
+                              decay_rate_per_hour=None)
+    assert _load(site_dict, tmp_path).fingerprint() == before
+
+
+def test_resource_and_output_settings_never_enter_the_fingerprint(site_dict, tmp_path):
+    before = _load(site_dict, tmp_path).fingerprint()
+    site_dict["model"].update(
+        particle_buffer_per_release_group=12_345, particle_buffer_margin=2.0,
+        time_buffer_size=5, screen_output_time_interval=60, write_tracks=True,
+        tracks_writer_skip_properties=["age"], grid_file_per_chunk=True)
+    assert _load(site_dict, tmp_path).fingerprint() == before
+
+
+# --- decay given as a rate -----------------------------------------------------
+
+def test_a_decay_rate_is_the_same_decay_as_its_half_life(site_dict, tmp_path):
+    import math
+    by_half_life = _load(site_dict, tmp_path)
+    site_dict["model"].pop("edna_half_life_hours")
+    site_dict["model"]["decay_rate_per_hour"] = math.log(2) / 6
+    by_rate = _load(site_dict, tmp_path)
+    assert by_rate.model.decay_rate == pytest.approx(by_half_life.model.decay_rate, rel=1e-12)
+    assert by_rate.model.half_life_hours == pytest.approx(6.0)
+    assert by_rate.particles_alive_at_end == pytest.approx(
+        by_half_life.particles_alive_at_end, rel=1e-9)
+    assert by_rate.fingerprint() != by_half_life.fingerprint()
+
+
+@pytest.mark.parametrize("model, match", [
+    ({"decay_rate_per_hour": 0.1}, "both"),
+    ({"edna_half_life_hours": None}, "neither"),
+    ({"edna_half_life_hours": None, "decay_rate_per_hour": 0}, "decay_rate_per_hour"),
+])
+def test_exactly_one_of_half_life_and_rate(site_dict, tmp_path, model, match):
+    site_dict["model"].update(model)
+    with pytest.raises(ConfigError, match=match):
+        _load(site_dict, tmp_path)
+
+
+# --- statistics grids in metres --------------------------------------------------
+
+def _metric(site_dict, tmp_path, poly=None, **grid):
+    spec = site_dict["stats"][0]
+    for k in ("grid_center", "rows", "cols", "span"):
+        spec.pop(k)
+    spec.update(grid)
+    if poly is not None:
+        (tmp_path / "testsite").mkdir(exist_ok=True)
+        np.savetxt(tmp_path / "testsite" / "poly.csv", np.asarray(poly), delimiter=",")
+    cfg = _load(site_dict, tmp_path)
+    return cfg, cfg.stats_grids[spec["name"]]
+
+
+def test_a_metric_grid_over_the_domain_plus_a_buffer(site_dict, tmp_path):
+    """A 4 x 4 km box at 36.3 S with a 2 km buffer and 25 m cells: 8 km / 25 m =
+    320 cells each way, centred on the box, and 25 m wide at the centre in
+    OceanTracker's own metric (111 km per degree, x cos(lat) in longitude)."""
+    import math
+    lat0, lon0 = -36.3, 174.8
+    dlat = 4000 / 111_000
+    dlon = 4000 / (111_000 * math.cos(math.radians(lat0)))
+    poly = [[lon0 - dlon / 2, lat0 - dlat / 2], [lon0 + dlon / 2, lat0 - dlat / 2],
+            [lon0 + dlon / 2, lat0 + dlat / 2], [lon0 - dlon / 2, lat0 + dlat / 2]]
+    cfg, g = _metric(site_dict, tmp_path, poly, cell_size_m=25, extent_buffer_m=2000)
+    assert cfg.stats[0].extent == "domain"
+    assert (g.rows, g.cols) == (320, 320)
+    assert g.center == pytest.approx((lon0, lat0))
+    assert g.geographic
+    assert g.cell_size_m == pytest.approx((25.0, 25.0))
+    assert g.span == pytest.approx((2 * dlon, 2 * dlat))
+
+
+def test_a_metric_grid_rounds_up_to_whole_cells(site_dict, tmp_path):
+    """On a metre hindcast: 1010 m at 100 m cells is 11 cells, not 10."""
+    _, g = _metric(site_dict, tmp_path, cell_size_m=100,
+                   extent=[1_750_000, 5_900_000, 1_751_010, 5_900_400])
+    assert not g.geographic
+    assert (g.cols, g.rows) == (11, 4)
+    assert g.span == (1100.0, 400.0)
+    assert g.center == (1_750_505.0, 5_900_200.0)
+
+
+def test_build_params_hands_oceantracker_the_resolved_grid(site_dict, profile_dict, tmp_path):
+    from edna_sampling.params import build_params
+    _, g = _metric(site_dict, tmp_path, cell_size_m=100,
+                   extent=[1_750_000, 5_900_000, 1_751_000, 5_900_500])
+    site = _load(site_dict, tmp_path)
+    (tmp_path / "prof.yaml").write_text(yaml.safe_dump(profile_dict))
+    params = build_params(site, MachineProfile.load(tmp_path / "prof.yaml"), 1,
+                          np.zeros((site.release_points.n, 2)))
+    stat = params["particle_statistics"][0]
+    assert (stat["rows"], stat["cols"]) == (5, 10)
+    assert stat["grid_center"] == [1_750_500.0, 5_900_250.0]
+    assert (stat["span_x"], stat["span_y"]) == (1000.0, 500.0)
+    assert "cell_size_m" not in stat and "extent" not in stat
+
+
+def test_a_native_grid_is_passed_through_unchanged(site_dict, tmp_path):
+    g = _load(site_dict, tmp_path).stats_grids["test_3d"]
+    assert (g.center, g.rows, g.cols, g.span) == ((174.8, -36.3), 10, 10, (0.05, 0.05))
+    assert g.geographic
+
+
+@pytest.mark.parametrize("grid, match", [
+    ({"cell_size_m": 25, "rows": 10}, "not both"),
+    ({"extent": "domain"}, "need cell_size_m"),
+    ({"cell_size_m": 25, "extent": "polygon.csv"}, "'domain'"),
+    ({"cell_size_m": 25, "extent": [0, 0, 1]}, "x_min, y_min, x_max, y_max"),
+    ({"cell_size_m": 25, "extent": [1, 0, 0, 1]}, "x_min < x_max"),
+    ({"cell_size_m": 25, "extent_buffer_m": -1}, "extent_buffer_m"),
+    ({"cell_size_m": 0}, "cell_size_m"),
+    ({}, "missing 'grid_center'"),
+])
+def test_metric_grid_validation(site_dict, tmp_path, grid, match):
+    spec = site_dict["stats"][0]
+    for k in ("grid_center", "rows", "cols", "span"):
+        spec.pop(k)
+    spec.update(grid)
+    with pytest.raises(ConfigError, match=match):
+        _load(site_dict, tmp_path)
+
+
+def test_a_grid_over_a_missing_domain_says_so(site_dict, tmp_path):
+    with pytest.raises(ConfigError, match="needs the site's polygon"):
+        _metric(site_dict, tmp_path, cell_size_m=25)

@@ -9,7 +9,7 @@ The pipeline has five stages; see docs/architecture.md for how they fit together
   2. release points   Lloyd-relaxed source locations for a site
   3. model run        OceanTracker, one chunk of release groups per job
   4. condense         chunked model output -> one portable analysis product
-  5. figures          detectability analysis and paper figures
+  5. figures          detectability analysis and figures
 
 Stages 1-3 need OceanTracker and the hindcast and run where the data is; stages
 4-5 read the condensed product and run anywhere. The analysis code never imports

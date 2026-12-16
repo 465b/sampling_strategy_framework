@@ -382,9 +382,9 @@ def greedy_fast(detectable, k):
     """`greedy` with the same contract, O(k) vectorised instead of an O(k·n_y·n_x)
     Python triple loop.
 
-    Originally written in 2026_07_22_paper_figures.ipynb because the coverage
-    sweeps call the optimiser thousands of times. It is the implementation the
-    paper figures actually use; `tests/test_stats.py` pins it against `greedy`.
+    The coverage sweeps call the optimiser thousands of times, so this is what
+    `optimize_stations` uses for "greedy"; `tests/test_detection.py` pins it
+    against `greedy`.
     """
     n_rel, n_y, n_x = detectable.shape
     det = detectable.reshape(n_rel, n_y * n_x)
@@ -401,11 +401,14 @@ def greedy_fast(detectable, k):
     return locations, {int(s) for s in np.where(covered)[0]}
 
 
-def optimize_stations(detectable, k, method="greedy", *, random_seed=0):
+def optimize_stations(detectable, k, method="greedy", *, random_seed=0,
+                      population_size=200, n_generations=400):
     """The one switch point for which optimiser makes the headline selection.
 
     `detectable` is a bool array (n_releases, n_y, n_x). Every method returns the
     same `(locations, covered_set)` contract, locations as (iy, ix) grid indices.
+    `population_size` and `n_generations` are the genetic algorithm's search
+    budget (`analysis.optimizer.genetic`); the other methods ignore them.
     """
     if method in ("greedy", "greedy_fast"):
         return greedy_fast(detectable, k)
@@ -414,8 +417,8 @@ def optimize_stations(detectable, k, method="greedy", *, random_seed=0):
     if method == "simulated_annealing":
         return simulated_annealing(detectable, k, random_seed=random_seed)
     if method == "genetic":
-        return genetic_algorithm(detectable, k, population_size=200,
-                                 n_generations=400, random_seed=random_seed)
+        return genetic_algorithm(detectable, k, population_size=population_size,
+                                 n_generations=n_generations, random_seed=random_seed)
     raise ValueError(
         f"unknown optimizer {method!r}; expected one of greedy, greedy_reference, "
         f"simulated_annealing, genetic"

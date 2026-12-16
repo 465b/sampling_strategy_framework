@@ -19,21 +19,25 @@ __all__ = [
 ]
 
 
-def detectable(conc_vert_avg, filtered_volume, threshold_copies):
+def detectable(conc_vert_avg, filtered_volume, threshold_copies, comparison=">="):
     """Which (source, cell, time) combinations a sample would detect.
 
     A sample at a cell detects a source when the eDNA it filters carries at least
     `threshold_copies`:
 
-        conc [copies/m^3] * filtered_volume [m^3] > threshold_copies
+        conc [copies/m^3] * filtered_volume [m^3]  >=  threshold_copies
+
+    or, with `comparison=">"`, more than `threshold_copies`.
 
     `conc_vert_avg` is (time, release_group, y, x) as written by `edna condense`;
     the result has the same shape and is boolean.
-
-    Strictly greater, not >=, matching the notebook this came from.
     """
-    conc = np.asarray(conc_vert_avg)
-    return conc * float(filtered_volume) > float(threshold_copies)
+    copies = np.asarray(conc_vert_avg) * float(filtered_volume)
+    if comparison == ">=":
+        return copies >= float(threshold_copies)
+    if comparison == ">":
+        return copies > float(threshold_copies)
+    raise ValueError(f"comparison must be '>=' or '>', got {comparison!r}")
 
 
 def detectability_map(det):
@@ -66,7 +70,7 @@ def footprint_area_km2(det, cell_area, *, weighted=True):
 def representative_source(footprint_km2):
     """Index of the source whose total footprint is closest to the median.
 
-    The paper's "example source" panels use this rather than a hand-picked index,
+    An "example source" figure should use this rather than a hand-picked index,
     so the illustration is typical of the site instead of flattering to it.
     """
     total = np.asarray(footprint_km2).sum(axis=0)
@@ -87,18 +91,21 @@ def sources_detected_by(det_at_time, stations):
     return {int(s) for s in np.where(det[:, rows, cols].any(axis=1))[0]}
 
 
-def coverage_curve(det_at_time, k_max, *, method="greedy", random_seed=0):
+def coverage_curve(det_at_time, k_max, *, method="greedy", random_seed=0,
+                   optimizer_options=None):
     """Sources covered as a function of station count, for k = 1..k_max.
 
-    Returns an integer array of length `k_max`. Each k is optimised independently,
-    matching the notebook; for the greedy optimiser the result is nested anyway,
-    but that is a property of greedy rather than something to rely on.
+    Returns an integer array of length `k_max`. Each k is optimised independently;
+    for the greedy optimiser the result is nested anyway, but that is a property
+    of greedy rather than something to rely on. `optimizer_options` go to
+    `detection.optimize_stations` (e.g. the genetic algorithm's budget).
     """
     from edna_sampling.detection import optimize_stations
 
     det = np.asarray(det_at_time)
     out = np.zeros(int(k_max), dtype=int)
     for k in range(1, int(k_max) + 1):
-        _, covered = optimize_stations(det, k, method=method, random_seed=random_seed)
+        _, covered = optimize_stations(det, k, method=method, random_seed=random_seed,
+                                       **(optimizer_options or {}))
         out[k - 1] = len(covered)
     return out

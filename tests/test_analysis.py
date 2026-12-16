@@ -15,11 +15,22 @@ def test_detection_threshold_is_concentration_times_filtered_volume():
     assert det.tolist() == [[[[False, True]]]]
 
 
-def test_the_threshold_is_strict():
-    """Exactly at threshold is not a detection - matching the notebook."""
+def test_reaching_the_threshold_is_a_detection_by_default():
     conc = np.array([[[[1.5]]]])
-    assert not detectable(conc, 10.0, 15.0).any()
-    assert detectable(conc, 10.0, 14.999).all()
+    assert detectable(conc, 10.0, 15.0).all()
+    assert not detectable(conc, 10.0, 15.001).any()
+
+
+def test_the_threshold_can_be_made_strict():
+    """`comparison: ">"` - exactly at threshold is then not a detection."""
+    conc = np.array([[[[1.5]]]])
+    assert not detectable(conc, 10.0, 15.0, ">").any()
+    assert detectable(conc, 10.0, 14.999, ">").all()
+
+
+def test_an_unknown_comparison_is_rejected():
+    with pytest.raises(ValueError, match="comparison"):
+        detectable(np.ones((1, 1, 1, 1)), 1.0, 1.0, "=>")
 
 
 def test_detectability_map_counts_sources_per_cell():
