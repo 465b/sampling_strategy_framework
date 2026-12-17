@@ -69,24 +69,24 @@ def _oceantracker_version() -> str | None:
         return None
 
 
-def _oceantracker_source() -> dict | None:
-    """Where oceantracker was installed from, if not from a package index.
+def _install_source(dist_name: str) -> dict | None:
+    """Where a distribution was installed from, if not from a package index.
 
     A PyPI release is identified by its version. Two other installs are not,
     because their version string is whatever the source's pyproject says (every
-    `dev` commit reports the same one):
+    development commit reports the same one):
 
     * a local directory, usually an editable install of a development checkout:
       record the checkout's path, commit and dirtiness;
-    * a git URL (`pip install "oceantracker @ git+https://...@<commit>"`, how
-      the pinned run envs are built): record the URL and the commit pip
-      resolved, from the `vcs_info` pip writes into direct_url.json.
+    * a git URL (`pip install "<name> @ git+https://...@<commit>"`, the way to
+      pin an exact commit without a checkout): record the URL and the commit
+      pip resolved, from the `vcs_info` pip writes into direct_url.json.
 
     None for an install from an index.
     """
     try:
         from importlib.metadata import distribution
-        raw = distribution("oceantracker").read_text("direct_url.json")
+        raw = distribution(dist_name).read_text("direct_url.json")
     except Exception:
         return None
     if not raw:
@@ -108,6 +108,21 @@ def _oceantracker_source() -> dict | None:
     return {"path": str(path),
             "editable": bool((info.get("dir_info") or {}).get("editable", False)),
             **_git_state(path)}
+
+
+def _oceantracker_source() -> dict | None:
+    return _install_source("oceantracker")
+
+
+def _framework_state() -> dict:
+    """Commit and dirtiness of this package: from its git checkout when it
+    runs from one (an editable install), else from pip's record of a git-URL
+    install. Empty for an index install."""
+    state = _git_state()
+    if state:
+        return state
+    src = _install_source("edna-sampling") or {}
+    return {k: src[k] for k in ("commit", "dirty") if k in src}
 
 
 def _oceantracker_identity() -> dict:
@@ -154,7 +169,7 @@ def environment(*, packages: list[str] | None = None) -> dict:
     """
     if packages is None:
         packages = installed_packages()
-    framework = _git_state()
+    framework = _framework_state()
     return {
         "edna_sampling": {"version": __version__,
                           "commit": framework.get("commit"),
@@ -235,7 +250,7 @@ def write_manifest(site: SiteConfig, profile: MachineProfile,
             "oceantracker": _oceantracker_version(),
             "oceantracker_source": _oceantracker_source(),
         },
-        "git": _git_state(),
+        "git": _framework_state(),
         # the full list behind environment.packages_sha256, so two runs' (or
         # two machines') package sets can be diffed when their hashes differ
         "packages": packages,

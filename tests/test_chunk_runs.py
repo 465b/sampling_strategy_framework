@@ -360,6 +360,24 @@ def test_a_git_url_install_of_oceantracker_records_its_commit(monkeypatch):
     assert ot["dirty"] is False
 
 
+def test_a_git_url_install_of_the_framework_records_its_commit(monkeypatch):
+    """A user can pin the framework by commit without a checkout, the same way
+    as OceanTracker; the commit must still reach every chunk record."""
+    import importlib.metadata as md
+    import edna_sampling.manifest as manifest
+
+    monkeypatch.setattr(manifest, "_git_state", lambda repo=None: {})   # no checkout
+
+    class _Dist:
+        def read_text(self, name):
+            return json.dumps({"url": "https://github.com/465b/sampling_strategy_framework",
+                               "vcs_info": {"vcs": "git", "commit_id": "b8252fa0" * 5}})
+
+    monkeypatch.setattr(md, "distribution", lambda name: _Dist())
+    fw = environment(packages=[])["edna_sampling"]
+    assert fw == {"version": fw["version"], "commit": "b8252fa0" * 5, "dirty": False}
+
+
 def test_the_environment_holds_nothing_machine_specific():
     """Two machines built the same way must produce equal environments."""
     env = environment()
