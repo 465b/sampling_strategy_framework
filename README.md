@@ -86,7 +86,13 @@ $EDITOR profiles/<profile>.yaml     # a hindcast, an output root, a job count
 edna info <config> --profile <profile>
 ```
 
-`--profile` takes a name or a path.
+`--profile` takes a path or a name. A name is looked up as `<name>.yaml` in
+`./profiles/`, then in each directory listed in `$EDNA_PROFILES` (separated by
+`:` like `PATH`). To use names from another repo, export it once:
+
+```bash
+export EDNA_PROFILES=/path/to/your/profiles
+```
 
 ## Running an experiment
 

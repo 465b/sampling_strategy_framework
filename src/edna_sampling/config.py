@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 from dataclasses import dataclass, field, asdict
 from functools import cached_property
 from pathlib import Path
@@ -1367,6 +1368,44 @@ class MachineProfile:
             local=local,
             python=None if raw.get("python") is None else str(raw["python"]),
             source_path=path,
+        )
+
+    #: Extra directories to look up profile names in, separated like PATH.
+    SEARCH_ENV: ClassVar[str] = "EDNA_PROFILES"
+
+    @classmethod
+    def search_dirs(cls) -> list[Path]:
+        """Where a profile *name* is looked up, in order: ./profiles/, then each
+        directory in $EDNA_PROFILES (separated by os.pathsep, like PATH)."""
+        extra = os.environ.get(cls.SEARCH_ENV, "")
+        dirs = [Path.cwd() / "profiles"]
+        dirs += [Path(d).expanduser() for d in extra.split(os.pathsep) if d.strip()]
+        return dirs
+
+    @classmethod
+    def find(cls, value: str | Path) -> "MachineProfile":
+        """Load a profile given as a path, or as a name looked up in `search_dirs`.
+
+        There is deliberately no fallback relative to the installed package: an
+        installed copy has no profiles next to it, and a checkout's profiles are
+        one user's machines. Point $EDNA_PROFILES at the directory instead.
+        """
+        candidate = Path(value).expanduser()
+        if candidate.is_file():
+            return cls.load(candidate)
+        dirs = cls.search_dirs()
+        for d in dirs:
+            p = d / f"{value}.yaml"
+            if p.is_file():
+                return cls.load(p)
+        known = sorted({p.stem for d in dirs if d.is_dir() for p in d.glob("*.yaml")})
+        searched = "\n".join(f"    {d}" + ("" if d.is_dir() else "  (does not exist)")
+                             for d in dirs)
+        raise ConfigError(
+            f"no machine profile {value!r}. Looked for {value}.yaml in:\n{searched}\n"
+            f"  Known there: {', '.join(known) or '(none)'}.\n"
+            f"  Pass a path, add profiles/<name>.yaml here, or list a directory of "
+            f"profiles in ${cls.SEARCH_ENV}."
         )
 
     def hindcast(self, name: str) -> HindcastSource:

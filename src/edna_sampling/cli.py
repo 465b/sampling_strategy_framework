@@ -45,18 +45,7 @@ def _resolve_profile(value: str | None) -> MachineProfile:
             "  A profile says where hindcasts and output live on this machine; "
             "start from profiles/template.yaml."
         )
-    candidate = Path(value)
-    if candidate.is_file():
-        return MachineProfile.load(candidate)
-    for root in (Path.cwd() / "profiles", Path(__file__).resolve().parents[1] / "profiles"):
-        p = root / f"{value}.yaml"
-        if p.is_file():
-            return MachineProfile.load(p)
-    known = sorted(p.stem for p in (Path.cwd() / "profiles").glob("*.yaml"))
-    raise ConfigError(
-        f"no machine profile {value!r}. Known here: {', '.join(known) or '(none)'}. "
-        "Pass a path, or add profiles/<name>.yaml."
-    )
+    return MachineProfile.find(value)
 
 
 def _cmd_info(args) -> int:
@@ -542,7 +531,8 @@ def build_parser() -> argparse.ArgumentParser:
     def add_common(p):
         p.add_argument("config", help="path to a site config YAML")
         p.add_argument("--profile", default=None,
-                       help="machine profile name or path")
+                       help="machine profile: a path, or a name looked up in "
+                            "./profiles/ then $EDNA_PROFILES")
         return p
 
     p_info = add_common(sub.add_parser("info", help="summarise an experiment"))

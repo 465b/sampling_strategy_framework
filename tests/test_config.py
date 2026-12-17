@@ -256,6 +256,53 @@ def test_profile_rejects_retired_scheduler_key(profile_dict, tmp_path):
         MachineProfile.load(p)
 
 
+# --- finding a profile by name ---------------------------------------------
+
+def _write_profile(profile_dict, directory, name):
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"{name}.yaml").write_text(yaml.safe_dump(profile_dict))
+
+
+def test_find_looks_in_the_working_directory_first(profile_dict, tmp_path, monkeypatch):
+    _write_profile(profile_dict, tmp_path / "work" / "profiles", "box")
+    _write_profile(profile_dict, tmp_path / "shared", "box")
+    monkeypatch.chdir(tmp_path / "work")
+    monkeypatch.setenv("EDNA_PROFILES", str(tmp_path / "shared"))
+    assert MachineProfile.find("box").source_path == tmp_path / "work" / "profiles" / "box.yaml"
+
+
+def test_find_falls_back_to_every_directory_in_edna_profiles(profile_dict, tmp_path,
+                                                             monkeypatch):
+    """Run from another repo, a name still resolves - the reason the variable exists."""
+    import os
+    _write_profile(profile_dict, tmp_path / "b", "box")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("EDNA_PROFILES", os.pathsep.join(
+        [str(tmp_path / "a"), "", str(tmp_path / "b")]))
+    assert MachineProfile.find("box").source_path == tmp_path / "b" / "box.yaml"
+
+
+def test_find_accepts_a_path(profile_dict, tmp_path, monkeypatch):
+    _write_profile(profile_dict, tmp_path / "anywhere", "box")
+    monkeypatch.delenv("EDNA_PROFILES", raising=False)
+    assert MachineProfile.find(str(tmp_path / "anywhere" / "box.yaml")).name == "box"
+
+
+def test_find_reports_where_it_looked(profile_dict, tmp_path, monkeypatch):
+    """Without the searched directories the error cannot tell a typo from a
+    missing $EDNA_PROFILES."""
+    _write_profile(profile_dict, tmp_path / "shared", "box")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("EDNA_PROFILES", str(tmp_path / "shared"))
+    with pytest.raises(ConfigError) as exc:
+        MachineProfile.find("bx")
+    msg = str(exc.value)
+    assert str(tmp_path / "profiles") + "  (does not exist)" in msg
+    assert str(tmp_path / "shared") in msg
+    assert "Known there: box." in msg
+    assert "EDNA_PROFILES" in msg
+
+
 # --- input existence is checked separately from parsing --------------------
 
 def test_validate_inputs_reports_missing_files(site_dict, tmp_path):

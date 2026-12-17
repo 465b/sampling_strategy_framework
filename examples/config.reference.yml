@@ -1,5 +1,3 @@
-# yaml-language-server: $schema=../schemas/site-config.schema.json
-#
 # SITE CONFIG REFERENCE - every option, with its default and what it does.
 #
 # This is documentation, not a starting point. It loads, but it is not meant to
@@ -10,10 +8,9 @@
 # Keys shown with `# default:` may be deleted; the value given is what you get
 # by leaving them out. Keys without that note are required.
 #
-# The machine-readable version of this file is
-# schemas/site-config.schema.json, which your editor reads via the modeline on
-# line 1. tests/test_schemas.py holds both to edna_sampling/config.py, so
-# neither can drift from the parser.
+# The parser in edna_sampling/config.py is the authority: it rejects unknown
+# keys, and tests/test_config.py loads this file, so a key renamed or removed
+# there fails the tests until it is updated here too.
 
 # ---------------------------------------------------------------- identity --
 
@@ -255,7 +252,7 @@ stats:
     release_group_centered_grids: false # default: false
 
     # Escape hatch: passed straight through to OceanTracker for parameters this
-    # schema does not model. Unvalidated - you are on your own in here.
+    # config does not model. Unvalidated - you are on your own in here.
     extra: {}                           # default: {}
 
   # -- 2D, tow below the surface --------------------------------------------

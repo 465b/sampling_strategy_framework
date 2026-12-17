@@ -201,9 +201,8 @@ def test_figures_from_a_condensed_file_needs_no_profile(tmp_path, capsys):
     assert "machine profile" not in err, "should not ask for a profile it does not need"
 
 
-def test_figures_without_condensed_still_needs_a_profile(monkeypatch, capsys):
+def test_figures_without_condensed_still_needs_a_profile(capsys):
     """Without an explicit file the run's output location must be resolved."""
-    monkeypatch.delenv("EDNA_PROFILE", raising=False)
     assert main(["figures", CAPE]) == 2
     assert "no machine profile" in capsys.readouterr().err
 
