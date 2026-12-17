@@ -158,7 +158,9 @@ depth-band polygon (from the mesh's water_depth)
 ```
 
 then spreads `n` points over it by Lloyd relaxation (clipped Voronoi → centroid,
-until cell-area CV falls below target).
+until cell-area CV falls below target or stops improving). On a lon/lat mesh this
+runs in local metres (`release_points.spread_points`), so the spacing is even in
+metres rather than in degrees.
 
 This is a **separate up-front stage**, not something each job does. Every chunk
 must see the same sources; letting 400 jobs race to write one cache file is how

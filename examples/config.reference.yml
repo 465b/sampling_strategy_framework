@@ -36,7 +36,8 @@ hindcast: hauraki_gulf
 
 # Where the eDNA sources go. Points are spread by Lloyd relaxation, uniformly
 # per unit SEABED AREA - there is no depth or volume weighting, so the depth
-# distribution of the sources is the region's own hypsometry.
+# distribution of the sources is the region's own hypsometry. On a lon/lat
+# hindcast the relaxation runs in local metres, so the spacing is even in metres.
 release_points:
   # Number of sources. Also the number of chunks, at one release group per chunk.
   n: 100

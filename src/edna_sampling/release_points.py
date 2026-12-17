@@ -9,6 +9,11 @@ spaced rather than clustered. "Evenly" means uniform per unit seabed area: the
 relaxation weights Voronoi cells by area, never by depth or water volume. The
 depth distribution of the result is therefore the region's own hypsometry.
 
+On a lon/lat mesh the scatter and the relaxation run in local metres (see
+`spread_points`), so "evenly spaced" means evenly spaced in metres. Relaxing in
+degrees would keep the density uniform but compress the spacing east-west by
+cos(latitude), about 0.81 at 36 deg S.
+
 The mesh arrives as a `Mesh` (see `edna_sampling.mesh`), not as a path: the
 caller has already decided where it comes from, and this module should not care
 whether it was derived from the hindcast or named by a profile.
@@ -19,7 +24,11 @@ import xarray as xr
 import matplotlib.pyplot as plt
 from scipy.spatial import Voronoi
 from shapely.geometry import Polygon, Point
-from shapely.ops import unary_union
+from shapely.ops import transform, unary_union
+
+# WGS84, for the local metric projection of lon/lat regions
+WGS84_A = 6378137.0
+WGS84_E2 = 6.69437999014e-3
 
 
 def _depth_band_polygon(triang, node_depth, depth_range, bbox_poly):
@@ -370,6 +379,64 @@ def _lloyd_relax(points, region, cv_target=0.05, max_iter=100, plateau_tol=0.01,
                     'converged': stop == 'cv_target'}
 
 
+def local_metres(lon0, lat0):
+    """(forward, inverse) maps of a local equirectangular projection about
+    (lon0, lat0), scaled by the WGS84 meridional and prime-vertical radii of
+    curvature there. Both take and return (x, y) arrays.
+
+    Accurate to well under 0.1 % over a few tens of km, which is all a site
+    spans. Being linear, it maps straight edges to straight edges, so a point
+    inside the projected region maps back inside the original one.
+    """
+    phi = np.radians(lat0)
+    s2 = np.sin(phi) ** 2
+    m = WGS84_A * (1 - WGS84_E2) / (1 - WGS84_E2 * s2) ** 1.5
+    n = WGS84_A / np.sqrt(1 - WGS84_E2 * s2)
+    kx = np.radians(1.0) * n * np.cos(phi)
+    ky = np.radians(1.0) * m
+
+    def fwd(x, y):
+        return (np.asarray(x, float) - lon0) * kx, (np.asarray(y, float) - lat0) * ky
+
+    def inv(x, y):
+        return np.asarray(x, float) / kx + lon0, np.asarray(y, float) / ky + lat0
+
+    return fwd, inv
+
+
+def spread_points(region, n_points, *, seed=None, geographic=None, cv_target=0.05,
+                  max_iter=100):
+    """`n_points` spread evenly over `region`: a seeded uniform random scatter,
+    then Lloyd relaxation (`_lloyd_relax`). Returns (points, info), points in
+    the region's own coordinates.
+
+    For a lon/lat region (`geographic`; None detects it from the bounds) both
+    steps run in `local_metres` about the region's centroid and the points are
+    mapped back, so the Voronoi cells are the regions nearest each point in
+    metres. A metre region is used as it is.
+
+    Deterministic: the same region, `n_points` and `seed` give the same points
+    byte for byte, which is what lets a consumer rebuild the region and check
+    it against committed points.
+    """
+    from edna_sampling.config import _looks_geographic
+
+    if geographic is None:
+        geographic = _looks_geographic(*region.bounds)
+    rng = np.random.default_rng(seed)
+    if not geographic:
+        points = _random_points_in_polygon(region, n_points, rng)
+        return _lloyd_relax(points, region, cv_target=cv_target, max_iter=max_iter)
+
+    c = region.centroid
+    fwd, inv = local_metres(c.x, c.y)
+    region_m = transform(lambda x, y, z=None: fwd(x, y), region)
+    points = _random_points_in_polygon(region_m, n_points, rng)
+    points, info = _lloyd_relax(points, region_m, cv_target=cv_target, max_iter=max_iter)
+    lon, lat = inv(points[:, 0], points[:, 1])
+    return np.column_stack([lon, lat]), info
+
+
 def generate_release_locations_using_lloyd_relax(
     mesh,
     path_to_polygon,
@@ -410,7 +477,8 @@ def generate_release_locations_using_lloyd_relax(
 
     Points come out spread uniformly per unit *seabed area* over the admissible
     region: the relaxation weights cells by area alone, with no depth or volume
-    term. A design that samples by water volume, or that stratifies by depth,
+    term. On a lon/lat mesh the spreading is done in local metres
+    (`spread_points`); the points are returned in the mesh's coordinates. A design that samples by water volume, or that stratifies by depth,
     would need a weighted centroid here.
     """
     triang = mesh.triangulation()
@@ -451,9 +519,8 @@ def generate_release_locations_using_lloyd_relax(
                 f"min_flooded_fraction={min_flooded_fraction} inside bounding box."
             )
 
-    rng = np.random.default_rng(seed)
-    points = _random_points_in_polygon(region, n_points, rng)
-    points, info = _lloyd_relax(points, region, cv_target=cv_target, max_iter=max_iter)
+    points, info = spread_points(region, n_points, seed=seed, cv_target=cv_target,
+                                 max_iter=max_iter)
     if echo is not None:
         why = {'cv_target': f"reached cv_target {cv_target:g}",
                'plateau': "cell-area spread stopped improving",
