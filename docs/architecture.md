@@ -177,11 +177,26 @@ of the config, not of the order jobs happened to start.
 scheduler backend: a chunk is one independent process with no shared state, so a
 cluster user wraps `edna run --chunk N` in their own job array rather than having
 this package model a scheduler it cannot test. `edna status` reports complete /
-partial / missing; `--resume` submits only what is outstanding locally, and
-`--format chunks` prints the same set as an array spec for a cluster to consume.
-A chunk counts as complete only if it has `caseInfo.json` *and* a statistics file
-per configured statistic — a job that died partway leaves the first without the
-second.
+partial / missing; `--resume` submits only what is outstanding locally (within
+`--chunks`, if given), and `--format chunks` prints the same set as an array spec
+for a cluster to consume.
+A chunk counts as complete only if it has `caseInfo.json`, a statistics file
+per configured statistic, and `edna_chunk.json` — the record `edna run` writes as
+its last act, holding host, times, peak memory, fingerprint, release-point hash
+and software environment (`chunks.py`). Runs whose manifest predates the record
+keep the first two conditions only. `edna run` raises when OceanTracker reports
+failure (it returns None rather than raising), and holds `<run>/locks/chunk_NNN.lock`
+while it runs so a chunk never runs twice at once. Creating `<run>/STOP` drains a
+local submit: running chunks finish, no new ones start.
+
+How a run's chunks are spread over machines or jobs, and how their output is
+brought together, is left to the user: `--chunks` picks a range, and the record
+marks what is finished, so a copy or a sync can select by it. `edna verify` then
+checks the chunks wherever they came from: each against its own record (every
+file there, at its recorded size) and against the config (fingerprint, release
+points). It lists the software environments the chunks ran with rather than
+judging them; `--same-environment` makes a difference an error. The same check is
+`chunks.verify_chunk` for a script that gathers chunks itself.
 
 ### 5 · Condense
 

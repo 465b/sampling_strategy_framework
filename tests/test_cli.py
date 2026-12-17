@@ -146,7 +146,7 @@ def test_status_format_chunks_is_the_whole_run_by_default(monkeypatch, capsys,
     from edna_sampling.backends import COMPLETE, MISSING, PARTIAL
 
     monkeypatch.setattr("edna_sampling.backends.run_status",
-                        lambda site, profile: {COMPLETE: [1, 2], PARTIAL: [3],
+                        lambda site, profile, chunks=None: {COMPLETE: [1, 2], PARTIAL: [3],
                                                MISSING: list(range(4, 101))})
     rc = main(["status", CAPE, "--profile", sandbox_profile, "--format", "chunks"])
     assert capsys.readouterr().out.strip() == "1-100"
@@ -160,7 +160,7 @@ def test_status_format_chunks_with_resume_is_only_unfinished(monkeypatch, capsys
     from edna_sampling.backends import COMPLETE, MISSING, PARTIAL
 
     monkeypatch.setattr("edna_sampling.backends.run_status",
-                        lambda site, profile: {COMPLETE: [1, 2], PARTIAL: [3],
+                        lambda site, profile, chunks=None: {COMPLETE: [1, 2], PARTIAL: [3],
                                                MISSING: [7, 8, 9]})
     rc = main(["status", CAPE, "--profile", sandbox_profile,
                "--format", "chunks", "--resume"])
@@ -173,7 +173,7 @@ def test_status_resume_spec_is_shown_in_text_output(monkeypatch, capsys,
     from edna_sampling.backends import COMPLETE, MISSING, PARTIAL
 
     monkeypatch.setattr("edna_sampling.backends.run_status",
-                        lambda site, profile: {COMPLETE: [1], PARTIAL: [], MISSING: [2, 3]})
+                        lambda site, profile, chunks=None: {COMPLETE: [1], PARTIAL: [], MISSING: [2, 3]})
     main(["status", CAPE, "--profile", sandbox_profile, "--resume"])
     assert "resume: 2-3" in capsys.readouterr().out
 
@@ -183,7 +183,7 @@ def test_status_format_chunks_with_resume_is_silent_when_complete(monkeypatch, c
     from edna_sampling.backends import COMPLETE, MISSING, PARTIAL
 
     monkeypatch.setattr("edna_sampling.backends.run_status",
-                        lambda site, profile: {COMPLETE: list(range(1, 401)),
+                        lambda site, profile, chunks=None: {COMPLETE: list(range(1, 401)),
                                                PARTIAL: [], MISSING: []})
     rc = main(["status", CAPE, "--profile", sandbox_profile,
                "--format", "chunks", "--resume"])

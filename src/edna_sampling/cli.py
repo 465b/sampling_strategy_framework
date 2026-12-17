@@ -7,6 +7,7 @@
     edna run    <config>  --profile P --chunk N   run one chunk
     edna submit <config>  --profile P             launch every chunk locally
     edna status <config>  --profile P             how far along a run is
+    edna verify <config>  --profile P             check finished chunks against the config
     edna condense <config> --profile P            chunks -> a portable netCDF per statistic
     edna figures  <config> --profile P            figures + derived numbers
     edna all      <config> --profile P            submit + condense + figures
@@ -326,28 +327,35 @@ def _cmd_status(args) -> int:
     profile = _resolve_profile(args.profile)
     from edna_sampling.params import root_output_dir
 
-    status = run_status(site, profile)
+    # --chunks narrows everything below to one machine's range; without it the
+    # whole run is counted, which on a machine with a range shows the other
+    # machines' chunks as missing
+    selected = _parse_chunks(args.chunks, site.n_chunks) if args.chunks else None
+    status = run_status(site, profile, selected)
+    every = selected if selected is not None else list(range(1, site.n_chunks + 1))
 
     unfinished = sorted(status[PARTIAL] + status[MISSING])
 
     if args.format == "chunks":
         # Machine-readable array spec, for feeding to a scheduler. Without
-        # --resume it is the whole run (what to submit); with it, only the
+        # --resume it is the whole selection (what to submit); with it, only the
         # unfinished chunks (what to re-submit) - the same selection
         # `edna submit --resume` makes for a local run.
-        wanted = unfinished if args.resume else list(range(1, site.n_chunks + 1))
+        wanted = unfinished if args.resume else every
         if wanted:
             print(_compact(wanted))
         return 0 if not unfinished else 1
 
-    total = site.n_chunks
+    total = len(every)
     done = len(status[COMPLETE])
-    print(f"{site.run_name}  ->  {root_output_dir(site, profile)}")
+    scope = f"  [chunks {_compact(every)}]" if selected is not None else ""
+    print(f"{site.run_name}  ->  {root_output_dir(site, profile)}{scope}")
     print(f"  complete {done}/{total}"
           f"   partial {len(status[PARTIAL])}   missing {len(status[MISSING])}")
     if status[PARTIAL]:
-        print(f"  partial chunks started but produced no complete statistics; "
-              f"rerunning them is safe")
+        print("  partial chunks started but did not finish (no complete statistics, "
+              "or no edna_chunk.json); rerunning them is safe")
+    from edna_sampling.backends import stop_path
     from edna_sampling.manifest import read_manifest
     recorded = read_manifest(site, profile)
     if recorded is not None:
@@ -355,6 +363,13 @@ def _cmd_status(args) -> int:
                 "   <- CONFIG HAS CHANGED since this run started"
         print(f"  started {recorded.get('created')} "
               f"fingerprint {recorded.get('fingerprint')}{drift}")
+        submits = recorded.get("submits") or []
+        if submits:
+            last = submits[-1]
+            print(f"  last submit {last.get('time')} on {last.get('host')} "
+                  f"[{last.get('chunks')}]  ({len(submits)} in total)")
+    if stop_path(site, profile).exists():
+        print(f"  {stop_path(site, profile)} exists: a running submit is draining")
 
     if args.resume:
         # The spec to hand a scheduler, alongside the human-readable summary.
@@ -368,21 +383,12 @@ def _cmd_status(args) -> int:
 
 def _compact(nums: list[int]) -> str:
     """1,2,3,7 -> 1-3,7"""
-    if not nums:
-        return ""
-    parts, start, prev = [], nums[0], nums[0]
-    for n in nums[1:]:
-        if n == prev + 1:
-            prev = n
-            continue
-        parts.append(str(start) if start == prev else f"{start}-{prev}")
-        start = prev = n
-    parts.append(str(start) if start == prev else f"{start}-{prev}")
-    return ",".join(parts)
+    from edna_sampling.backends import compact
+    return compact(nums)
 
 
 def _cmd_submit(args) -> int:
-    from edna_sampling.backends import incomplete_chunks, submit_local
+    from edna_sampling.backends import select_chunks, stop_path, submit_local
     from edna_sampling.pipeline import release_points_path
 
     site = SiteConfig.load(args.config)
@@ -396,29 +402,118 @@ def _cmd_submit(args) -> int:
             f"  Run once before submitting:  edna points {args.config} --profile {profile.name}"
         )
 
-    if args.chunks:
-        chunks = _parse_chunks(args.chunks, site.n_chunks)
-    elif args.resume:
-        chunks = incomplete_chunks(site, profile)
-        if not chunks:
-            print(f"{site.run_name}: all {site.n_chunks} chunks already complete")
-            return 0
-    else:
-        chunks = list(range(1, site.n_chunks + 1))
+    # --chunks picks the range, --resume the unfinished chunks within it
+    selected = _parse_chunks(args.chunks, site.n_chunks) if args.chunks else None
+    chunks = select_chunks(site, profile, selected, args.resume)
+    if not chunks:
+        scope = f"chunks {_compact(selected)}" if selected else f"all {site.n_chunks} chunks"
+        print(f"{site.run_name}: {scope} already complete")
+        return 0
 
     if not args.dry_run:
         from edna_sampling.manifest import check_manifest, write_manifest
+        stop = stop_path(site, profile)
+        if stop.exists():
+            raise ConfigError(f"{stop} exists, left over from draining an earlier submit. "
+                              f"Delete it to start chunks again.")
         if not args.ignore_manifest:
             check_manifest(site, profile, cache)
-        manifest_file = write_manifest(site, profile, cache)
+        manifest_file = write_manifest(site, profile, cache, chunks=chunks,
+                                       n_parallel=args.n_parallel)
         print(f"  provenance: {manifest_file}")
 
     print(f"{site.run_name}: {len(chunks)} chunk(s) locally [{_compact(chunks)}]")
     result = submit_local(site, profile, chunks,
                           n_parallel=args.n_parallel, dry_run=args.dry_run,
                           verbose=args.verbose)
+    rc = 0
     if result.failed:
         print(f"failed chunks: {_compact(result.failed)}", file=sys.stderr)
+        rc = 1
+    if result.not_started:
+        print(f"not started (STOP): {_compact(result.not_started)}", file=sys.stderr)
+        rc = 1
+    return rc
+
+
+def _environment_label(env: dict) -> str:
+    f, o = env.get("edna_sampling") or {}, env.get("oceantracker") or {}
+    short = lambda c: (c or "?")[:8]                      # noqa: E731
+    return (f"framework {short(f.get('commit'))}{' (dirty)' if f.get('dirty') else ''}, "
+            f"oceantracker {o.get('version')} @ {short(o.get('commit'))}"
+            f"{' (dirty)' if o.get('dirty') else ''}, "
+            f"packages {(env.get('packages_sha256') or '?')[:8]}")
+
+
+def _cmd_verify(args) -> int:
+    """Check the run's finished chunks, however they got there.
+
+    For chunks run in several places and copied together by whatever means:
+    each one is checked against its own record and against the config, and the
+    software environments they ran with are listed, grouped. Whether different
+    environments may be combined is left to the user; only `--same-environment`
+    makes it an error.
+    """
+    from edna_sampling.backends import chunk_dir
+    from edna_sampling.chunks import read_record, verify_chunk
+    from edna_sampling.manifest import file_sha256
+    from edna_sampling.pipeline import release_points_path
+
+    site = SiteConfig.load(args.config)
+    profile = _resolve_profile(args.profile)
+    cache = release_points_path(site)
+    points_sha = file_sha256(cache) if cache.is_file() else None
+    selected = (_parse_chunks(args.chunks, site.n_chunks) if args.chunks
+                else list(range(1, site.n_chunks + 1)))
+
+    ok, unrecorded, absent = [], [], []
+    problems: dict[int, list[str]] = {}
+    groups: dict[str, tuple[dict, list[int], set]] = {}
+    for n in selected:
+        d = chunk_dir(site, profile, n)
+        if not d.is_dir():
+            absent.append(n)
+            continue
+        try:
+            record = read_record(d)
+        except ConfigError as exc:
+            problems[n] = [str(exc)]
+            continue
+        if record is None:
+            unrecorded.append(n)
+            continue
+        found = verify_chunk(site, d, release_points_sha256=points_sha)
+        if found:
+            problems[n] = found
+        else:
+            ok.append(n)
+        env = record.get("environment") or {}
+        key = json.dumps(env, sort_keys=True)
+        groups.setdefault(key, (env, [], set()))
+        groups[key][1].append(n)
+        groups[key][2].add(record.get("host") or "?")
+
+    print(f"{site.run_name}: {len(ok)}/{len(selected)} chunk(s) verified"
+          + (f" [{_compact(ok)}]" if ok else ""))
+    if points_sha is None:
+        print(f"  note: {cache} not found; release points not checked")
+    if unrecorded:
+        print(f"  no record (unfinished, or run before records existed) "
+              f"[{_compact(unrecorded)}]")
+    if absent:
+        print(f"  absent [{_compact(absent)}]")
+    if groups:
+        print(f"  software environment{'s' if len(groups) > 1 else ''}:")
+        for env, chunks, hosts in groups.values():
+            print(f"    [{_compact(chunks)}] on {', '.join(sorted(hosts))}: "
+                  f"{_environment_label(env)}")
+    for n, found in sorted(problems.items()):
+        for problem in found:
+            print(f"  chunk {n}: {problem}")
+    if problems:
+        return 1
+    if args.same_environment and len(groups) > 1:
+        print("  the chunks ran in different software environments (--same-environment)")
         return 1
     return 0
 
@@ -519,13 +614,16 @@ def build_parser() -> argparse.ArgumentParser:
                                "`edna submit --resume` makes")
     p_status.add_argument("--list", action="store_true",
                           help="list the chunk numbers still to do")
+    p_status.add_argument("--chunks", default=None,
+                          help="count only these chunks, e.g. this machine's range 201-320")
     p_status.set_defaults(func=_cmd_status)
 
     p_submit = add_common(sub.add_parser("submit", help="launch a run's chunks"))
     p_submit.add_argument("--chunks", default=None,
                           help="explicit selection, e.g. 1-10,15,20-30 (default: all)")
     p_submit.add_argument("--resume", action="store_true",
-                          help="only chunks that are missing or incomplete")
+                          help="only chunks that are missing or incomplete (within "
+                               "--chunks, if given)")
     p_submit.add_argument("--n-parallel", type=int, default=None,
                           help="local: override local.n_parallel_jobs")
     p_submit.add_argument("--dry-run", action="store_true",
@@ -539,12 +637,22 @@ def build_parser() -> argparse.ArgumentParser:
                           help="submit even though the config changed since the run started")
     p_submit.set_defaults(func=_cmd_submit)
 
+    p_verify = add_common(sub.add_parser(
+        "verify", help="check finished chunks against their records and the config, "
+                       "and list the software they ran with"))
+    p_verify.add_argument("--chunks", default=None,
+                          help="check only these chunks, e.g. 1-200")
+    p_verify.add_argument("--same-environment", action="store_true",
+                          help="fail if the chunks ran with different software")
+    p_verify.set_defaults(func=_cmd_verify)
+
     p_all = add_common(sub.add_parser(
         "all", help="submit + condense + figures, in one go"))
     p_all.add_argument("--chunks", default=None,
                        help="explicit selection, e.g. 1-10,15,20-30 (default: all)")
     p_all.add_argument("--resume", action="store_true",
-                       help="model only the chunks that are missing or incomplete")
+                       help="model only the chunks that are missing or incomplete "
+                            "(within --chunks, if given)")
     p_all.add_argument("--n-parallel", type=int, default=None,
                        help="override local.n_parallel_jobs")
     p_all.add_argument("--verbose", action="store_true",
@@ -571,9 +679,26 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> int:
+    # Line-buffered even into a pipe, so `edna submit ... | tee submit.log`
+    # shows each line as it happens and keeps them if the submit is killed.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(line_buffering=True)
+        except (AttributeError, ValueError):
+            pass                           # replaced by a test harness
     args = build_parser().parse_args(argv)
+    from edna_sampling.chunks import ChunkFailed
     try:
         return args.func(args)
+    except ChunkFailed as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except BrokenPipeError:
+        # `edna status | head`: the reader left; say nothing more, and keep
+        # Python from complaining about the unflushable stdout at exit
+        import os
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 1
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

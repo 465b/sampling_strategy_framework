@@ -22,6 +22,7 @@ class _Result:
     def __init__(self, failed=()):
         self.launched = 0
         self.failed = list(failed)
+        self.not_started = []
 
 
 @pytest.fixture
@@ -55,7 +56,7 @@ def stub_stages(monkeypatch, tmp_path):
 
     state = {"failed": []}
     monkeypatch.setattr(backends, "submit_local", fake_submit)
-    monkeypatch.setattr(backends, "incomplete_chunks", lambda s, p: state.get("incomplete", []))
+    monkeypatch.setattr(backends, "incomplete_chunks", lambda s, p, chunks=None: state.get("incomplete", []))
     monkeypatch.setattr(condense_mod, "condense_all", fake_condense_all)
     monkeypatch.setattr(condense_mod, "open_condensed", lambda p: _FakeDS())
     monkeypatch.setattr(figures_mod, "write_figures", fake_figures)

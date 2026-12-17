@@ -11,11 +11,13 @@ import glob
 import os
 import re
 import shutil
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
 
 import numpy as np
 
+from edna_sampling.chunks import ChunkFailed
 from edna_sampling.config import ConfigError, MachineProfile, SiteConfig
 from edna_sampling.mesh import load_mesh
 
@@ -25,6 +27,7 @@ __all__ = [
     "hindcast_files",
     "ensure_release_points",
     "run_chunk",
+    "ChunkFailed",
     "share_grid_file",
     "run_all",
 ]
@@ -215,7 +218,19 @@ def run_chunk(
 
     `dry_run` creates the output directory and returns without calling
     OceanTracker, which is enough to check paths and parameters.
+
+    A real run additionally:
+
+    * holds `<run>/locks/chunk_NNN.lock` while it runs, so a second process
+      started on the same chunk (a restarted `submit` whose children are still
+      running) refuses instead of running it twice;
+    * raises `ChunkFailed` when OceanTracker reports failure, so the process
+      exits non-zero;
+    * writes `edna_chunk.json` into the chunk directory as its last act. Only a
+      chunk with that record counts as complete (see `backends.chunk_state`).
     """
+    import time
+
     from edna_sampling.params import build_params
 
     site.validate_inputs(profile)
@@ -246,12 +261,44 @@ def run_chunk(
             echo("dry run; not calling oceantracker")
         return out
 
-    # imported here, not at module scope: importing oceantracker takes seconds
-    # and prints a banner, and nothing else in this module needs it
-    from oceantracker import main as ot_main
-    ot_main.run(params)
-    if not site.model.grid_file_per_chunk:
-        share_grid_file(out, echo=echo)
+    from edna_sampling.backends import stats_file
+    from edna_sampling.chunks import RECORD_NAME, ChunkLock, lock_path, write_record
+    from edna_sampling.manifest import file_sha256
+
+    points_sha256 = file_sha256(cache)
+    lock = ChunkLock(lock_path(site, profile, chunk_number)).acquire(echo=echo)
+    try:
+        # a rerun is unfinished until it ends, whatever the last run left here
+        (out / RECORD_NAME).unlink(missing_ok=True)
+        started = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        t0 = time.perf_counter()
+
+        # imported here, not at module scope: importing oceantracker takes
+        # seconds and prints a banner, and nothing else in this module needs it
+        from oceantracker import main as ot_main
+        case_info = ot_main.run(params)
+        if case_info is None or not Path(case_info).is_file():
+            logs = sorted(p.name for p in out.glob("*.err")) or ["run_log / caseLog files"]
+            raise ChunkFailed(
+                f"{site.run_name}: chunk {chunk_number}: OceanTracker reported an error and "
+                f"did not finish.\n  See {out}/ ({', '.join(logs)}).")
+        missing = [s.name for s in site.stats if stats_file(out, s.name) is None]
+        if missing:
+            raise ChunkFailed(
+                f"{site.run_name}: chunk {chunk_number}: OceanTracker finished but wrote no "
+                f"statistics file for {', '.join(missing)}")
+
+        if not site.model.grid_file_per_chunk:
+            share_grid_file(out, echo=echo)
+        record = write_record(site, profile, chunk_number, out,
+                              started=started, wall_seconds=time.perf_counter() - t0,
+                              release_points_sha256=points_sha256,
+                              n_release_groups=len(params["release_groups"]),
+                              case_info=Path(case_info))
+        if echo:
+            echo(f"  wrote {record}")
+    finally:
+        lock.release()
     return out
 
 
@@ -349,7 +396,7 @@ def run_all(
     written, and `figures` and `results` what `write_figures` and
     `site_results` produced.
     """
-    from edna_sampling.backends import incomplete_chunks, submit_local
+    from edna_sampling.backends import compact, select_chunks, submit_local
     from edna_sampling.condense import condense_all, open_condensed
     from edna_sampling.figures import site_results, write_figures
     from edna_sampling.manifest import check_manifest, write_manifest
@@ -364,29 +411,26 @@ def run_all(
         )
 
     # ---- 1. model ------------------------------------------------------
-    if chunks is not None:
-        wanted = list(chunks)
-    elif resume:
-        wanted = incomplete_chunks(site, profile)
-    else:
-        wanted = list(range(1, site.n_chunks + 1))
+    wanted = select_chunks(site, profile, chunks, resume)
 
     result = None
     if not wanted:
-        echo(f"{site.run_name}: all {site.n_chunks} chunk(s) already complete")
+        echo(f"{site.run_name}: all selected chunk(s) already complete")
     else:
         if not ignore_manifest:
             check_manifest(site, profile, cache)
-        echo(f"  provenance: {write_manifest(site, profile, cache)}")
-        echo(f"{site.run_name}: {len(wanted)} chunk(s) locally")
+        echo(f"  provenance: {write_manifest(site, profile, cache, chunks=wanted, n_parallel=n_parallel, action='all')}")
+        echo(f"{site.run_name}: {len(wanted)} chunk(s) locally [{compact(wanted)}]")
         result = submit_local(site, profile, wanted, n_parallel=n_parallel,
                               dry_run=False, verbose=verbose)
-        if result.failed:
+        if result.failed or result.not_started:
             raise ConfigError(
-                f"{site.run_name}: {len(result.failed)} chunk(s) failed: "
-                f"{result.failed}\n"
-                f"  Nothing was condensed. See <output>/logs/chunk_NNN.log, then "
-                f"re-run with resume=True."
+                f"{site.run_name}: {len(result.failed)} chunk(s) failed"
+                + (f" [{compact(result.failed)}]" if result.failed else "")
+                + (f", {len(result.not_started)} not started (STOP) "
+                   f"[{compact(result.not_started)}]" if result.not_started else "")
+                + ".\n  Nothing was condensed. See <output>/logs/chunk_NNN.log, then "
+                  "re-run with resume=True."
             )
 
     # ---- 2. condense ---------------------------------------------------
